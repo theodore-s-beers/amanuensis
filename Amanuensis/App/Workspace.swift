@@ -1,0 +1,251 @@
+import SwiftUI
+
+struct Workspace: View {
+  @ObservedObject var store: EditorStore
+  @AppStorage("provider") private var provider = Provider.openAI.rawValue
+  @State private var selection: TextSelection?
+  @State private var draft = ""
+  @State private var page: Page = .split
+  @State private var selectedPassage: (revision: UUID, range: NSRange)?
+  @State private var settings = false
+  @State private var history = false
+  @State private var deleting = false
+  @State private var sending = false
+  @FocusState private var focused: Field?
+  private enum Field { case document, assistant }
+
+  private enum Page: String, CaseIterable {
+    case document = "Document"
+    case split = "Split view"
+    case assistant = "Assistant"
+  }
+
+  var body: some View {
+    NavigationStack {
+      GeometryReader { area in
+        let width = area.size.width
+        let height = area.size.height
+        let splitHeight = (height * 0.6).rounded(.down)
+        // Keep one instance of each input mounted across page changes.
+        ZStack(alignment: .topLeading) {
+          document
+            .frame(width: width, height: page == .split ? splitHeight : height)
+            .offset(x: page == .assistant ? -width : 0)
+            .accessibilityHidden(page == .assistant)
+            .allowsHitTesting(page != .assistant)
+          conversation
+            .frame(width: width, height: page == .split ? height - splitHeight : height)
+            .background(.background)
+            .overlay(alignment: .top) { if page == .split { Divider() } }
+            .offset(x: page == .document ? width : 0, y: page == .split ? splitHeight : 0)
+            .accessibilityHidden(page == .document)
+            .allowsHitTesting(page != .document)
+        }
+        .frame(width: width, height: height, alignment: .topLeading)
+        .clipped()
+        .contentShape(Rectangle())
+        .gesture(
+          PageSwipe(direction: .right) {
+            if page == .assistant { show(.split) } else if page == .split { show(.document) }
+          }
+        )
+        .gesture(
+          PageSwipe(direction: .left) {
+            if page == .document { show(.split) } else if page == .split { show(.assistant) }
+          })
+      }
+      .navigationTitle(page == .split ? "Amanuensis" : page.rawValue)
+      .navigationBarTitleDisplayMode(.inline)
+      .toolbar {
+        ToolbarItemGroup(placement: .topBarLeading) {
+          Button("Undo", systemImage: "arrow.uturn.backward") {
+            if let parent = store.book.current.parent { checkout(parent) }
+          }.disabled(store.book.current.parent == nil)
+          Button("Redo", systemImage: "arrow.uturn.forward") {
+            if let child = store.book.children.last { checkout(child.id) }
+          }.disabled(store.book.children.isEmpty)
+        }
+        ToolbarItem(placement: .topBarTrailing) {
+          Menu {
+            Picker("Workspace view", selection: Binding(get: { page }, set: show)) {
+              ForEach(Page.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+            }
+            Divider()
+            Button("Revision history", systemImage: "clock") { history = true }
+            Button("Assistant settings", systemImage: "key") { settings = true }
+            Button("Delete document and history", role: .destructive) { deleting = true }
+              .disabled(sending)
+          } label: {
+            Image(systemName: "ellipsis.circle").accessibilityLabel("Document options")
+          }
+        }
+        ToolbarItemGroup(placement: .keyboard) {
+          Spacer()
+          Button("Done") { focused = nil }
+        }
+      }
+      .disabled(store.locked)
+      .sheet(isPresented: $settings) {
+        SettingsView(provider: Provider(rawValue: provider) ?? .openAI)
+      }
+      .sheet(isPresented: $history) { HistoryView(store: store) }
+      .confirmationDialog(
+        "Permanently delete this document, every revision, and its conversation?",
+        isPresented: $deleting, titleVisibility: .visible
+      ) {
+        Button("Delete permanently", role: .destructive) {
+          if store.update({ $0 = Notebook() }) {
+            selection = nil
+            draft = ""
+          }
+        }
+      }
+      .alert(
+        "Amanuensis",
+        isPresented: Binding(get: { store.error != nil }, set: { if !$0 { store.error = nil } })
+      ) {
+        Button("OK") { store.error = nil }
+      } message: {
+        Text(store.error ?? "")
+      }
+    }
+  }
+
+  @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+  private func show(_ next: Page) {
+    if (next == .document && focused == .assistant) || (next == .assistant && focused == .document)
+    {
+      focused = nil
+    }
+    withAnimation(reduceMotion ? nil : .easeOut(duration: 0.22)) { page = next }
+  }
+
+  private var document: some View {
+    TextEditor(
+      text: Binding(
+        get: { store.book.text },
+        set: { new in
+          store.update { book in
+            try book.commit([.between(book.text, new)], base: book.head, origin: .writer)
+          }
+        }), selection: $selection
+    )
+    .font(.body).padding(.horizontal, 12)
+    .accessibilityLabel("Document").focused($focused, equals: .document)
+    .onChange(of: selection) { _, new in
+      // The editor can release its selection when the chat composer takes focus.
+      if let new, case .selection(let range) = new.indices {
+        selectedPassage = (store.book.head, NSRange(range, in: store.book.text))
+      }
+    }
+  }
+
+  private var conversation: some View {
+    VStack(alignment: .leading, spacing: 8) {
+      if page == .split { Text("Assistant").font(.headline) }
+      ScrollViewReader { proxy in
+        ScrollView {
+          LazyVStack(alignment: .leading, spacing: 12) {
+            if store.book.messages.isEmpty {
+              Text("Ask about your draft or recover an earlier passage.").foregroundStyle(
+                .secondary)
+            }
+            ForEach(store.book.messages) { message in
+              VStack(alignment: .leading, spacing: 4) {
+                Text(message.fromWriter ? "You" : "Assistant").font(.caption.bold())
+                Text(message.text).textSelection(.enabled)
+                if let proposal = message.proposal {
+                  if !proposal.edit.removed.isEmpty {
+                    Text(proposal.edit.removed).strikethrough().foregroundStyle(.secondary)
+                  }
+                  Text(proposal.edit.inserted).foregroundStyle(.tint)
+                  Button(proposal.base == store.book.head ? "Apply edit" : "Earlier proposal") {
+                    selection = nil
+                    store.update { book in
+                      try book.commit([proposal.edit], base: proposal.base, origin: .assistant)
+                    }
+                  }.disabled(proposal.base != store.book.head)
+                }
+              }.id(message.id)
+            }
+          }.frame(maxWidth: .infinity, alignment: .leading)
+        }.onChange(of: store.book.messages.last?.id) { _, id in
+          if let id { proxy.scrollTo(id, anchor: .bottom) }
+        }
+      }
+      HStack {
+        TextField("Message the assistant", text: $draft, axis: .vertical)
+          .lineLimit(1...3).textFieldStyle(.roundedBorder).focused($focused, equals: .assistant)
+        if sending {
+          ProgressView()
+        } else {
+          Button("Send", systemImage: "arrow.up.circle.fill") { Task { await send() } }
+            .labelStyle(.iconOnly).font(.title2)
+            .disabled(draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+        }
+      }
+    }.padding(.horizontal).padding(.vertical, 8)
+  }
+
+  private func checkout(_ id: UUID) {
+    selection = nil
+    selectedPassage = nil
+    store.update { try $0.checkout(id) }
+  }
+
+  @MainActor private func send() async {
+    guard !sending else { return }
+    let provider = Provider(rawValue: self.provider) ?? .openAI
+    do {
+      let key = try Credentials.read(provider)
+      let model = UserDefaults.standard.string(forKey: "model." + provider.rawValue) ?? ""
+      guard !key.isEmpty, !model.isEmpty else {
+        settings = true
+        return
+      }
+      let prompt = draft
+      let range =
+        selectedPassage.flatMap { $0.revision == store.book.head ? $0.range : nil }
+        ?? NSRange(location: 0, length: 0)
+      guard store.update({ $0.messages.append(Message(fromWriter: true, text: prompt)) }) else {
+        return
+      }
+      draft = ""
+      sending = true
+      defer { sending = false }
+      let reply = try await AssistantClient(provider: provider, model: model, key: key)
+        .reply(in: store.book, selection: range)
+      store.update { $0.messages.append(reply) }
+    } catch { store.error = error.localizedDescription }
+  }
+}
+
+// A directional recognizer lets vertical scrolling and ordinary taps stay native.
+private struct PageSwipe: UIGestureRecognizerRepresentable {
+  let direction: UISwipeGestureRecognizer.Direction
+  let action: () -> Void
+
+  func makeUIGestureRecognizer(context: Context) -> UISwipeGestureRecognizer {
+    let swipe = UISwipeGestureRecognizer()
+    swipe.direction = direction
+    swipe.cancelsTouchesInView = false
+    swipe.delegate = context.coordinator
+    return swipe
+  }
+
+  func handleUIGestureRecognizerAction(_ recognizer: UISwipeGestureRecognizer, context: Context) {
+    if recognizer.state == .ended { action() }
+  }
+
+  func makeCoordinator(converter: CoordinateSpaceConverter) -> Coordinator { Coordinator() }
+
+  final class Coordinator: NSObject, UIGestureRecognizerDelegate {
+    func gestureRecognizer(
+      _ gestureRecognizer: UIGestureRecognizer,
+      shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer
+    ) -> Bool {
+      true
+    }
+  }
+}
