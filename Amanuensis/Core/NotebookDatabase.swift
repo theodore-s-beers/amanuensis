@@ -15,11 +15,12 @@ enum StorageError: LocalizedError {
 }
 
 final class NotebookDatabase {
-  private static let schemaVersion: Int32 = 1
+  private static let schemaVersion: Int32 = 2
 
   let url: URL
   private let legacyJSONURL: URL?
   private let db: OpaquePointer
+  private(set) var needsPurge = false
 
   init(url: URL, legacyJSONURL: URL? = nil, busyTimeoutMs: Int32 = 5000) throws {
     self.url = url
@@ -71,25 +72,33 @@ final class NotebookDatabase {
     if hasLegacy, let legacyURL {
       try? database.removeFileIfPresent(at: legacyURL)
     }
+    if database.needsPurge {
+      try? database.purgePendingDeletedData()
+    }
     return (database, book)
   }
 
   func load() throws -> Notebook {
-    let state: (head: UUID, text: String)? = try querySingle(
-      "SELECT head_id, text FROM notebook_state WHERE id = 1;"
+    let state: (head: UUID, text: String, needsPurge: Bool)? = try querySingle(
+      "SELECT head_id, text, needs_purge FROM notebook_state WHERE id = 1;"
     ) { stmt in
       let headString = try columnText(stmt, 0)
       guard let head = UUID(uuidString: headString) else { throw NotebookError.invalidHistory }
       let text = try columnText(stmt, 1)
-      return (head, text)
+      let needsPurgeValue = sqlite3_column_int64(stmt, 2)
+      guard needsPurgeValue == 0 || needsPurgeValue == 1 else {
+        throw NotebookError.invalidHistory
+      }
+      return (head, text, needsPurgeValue == 1)
     }
 
     guard let state else {
       guard try isUninitialized() else { throw NotebookError.invalidHistory }
       let fresh = Notebook()
       try transaction {
-        try insertNotebookContents(fresh)
+        try insertNotebookContents(fresh, needsPurge: false)
       }
+      needsPurge = false
       return fresh
     }
 
@@ -192,8 +201,10 @@ final class NotebookDatabase {
     }
     guard proposalEditsByMessage.isEmpty else { throw NotebookError.invalidHistory }
 
-    return try Notebook(
+    let book = try Notebook(
       revisions: revisions, head: state.head, text: state.text, messages: messages)
+    needsPurge = state.needsPurge
+    return book
   }
 
   @discardableResult
@@ -238,21 +249,41 @@ final class NotebookDatabase {
     book = next
   }
 
+  func clearMessages(in book: inout Notebook) throws {
+    var next = book
+    next.messages.removeAll()
+    try transaction {
+      try execute("DELETE FROM proposal_edits;")
+      try execute("DELETE FROM messages;")
+      try execute("UPDATE notebook_state SET needs_purge = 1 WHERE id = 1;")
+    }
+    needsPurge = true
+    book = next
+    try purgeDeletedData()
+  }
+
+  func purgePendingDeletedData() throws {
+    guard needsPurge else { return }
+    try purgeDeletedData()
+  }
+
   func replace(with book: Notebook) throws {
     _ = try Notebook(
       revisions: book.revisions, head: book.head, text: book.text, messages: book.messages)
     try transaction {
       try clearAllTables()
-      try insertNotebookContents(book)
+      try insertNotebookContents(book, needsPurge: false)
     }
+    needsPurge = false
   }
 
   func reset(in book: inout Notebook) throws {
     let fresh = Notebook()
     try transaction {
       try clearAllTables()
-      try insertNotebookContents(fresh)
+      try insertNotebookContents(fresh, needsPurge: true)
     }
+    needsPurge = true
     book = fresh
     try purgeDeletedData()
   }
@@ -317,7 +348,8 @@ final class NotebookDatabase {
           CREATE TABLE IF NOT EXISTS notebook_state (
             id INTEGER PRIMARY KEY CHECK (id = 1),
             head_id TEXT NOT NULL REFERENCES revisions(id),
-            text TEXT NOT NULL
+            text TEXT NOT NULL,
+            needs_purge INTEGER NOT NULL DEFAULT 0 CHECK (needs_purge IN (0, 1))
           );
 
           CREATE TABLE IF NOT EXISTS messages (
@@ -346,6 +378,15 @@ final class NotebookDatabase {
           PRAGMA user_version = \(Self.schemaVersion);
           """)
       }
+    case 1:
+      try transaction {
+        try execute(
+          """
+          ALTER TABLE notebook_state
+            ADD COLUMN needs_purge INTEGER NOT NULL DEFAULT 0 CHECK (needs_purge IN (0, 1));
+          PRAGMA user_version = \(Self.schemaVersion);
+          """)
+      }
     case Self.schemaVersion:
       break
     default:
@@ -364,11 +405,11 @@ final class NotebookDatabase {
     try execute("DELETE FROM revisions;")
   }
 
-  private func insertNotebookContents(_ book: Notebook) throws {
+  private func insertNotebookContents(_ book: Notebook, needsPurge: Bool) throws {
     for revision in book.revisions {
       try insertRevision(revision)
     }
-    try insertState(head: book.head, text: book.text)
+    try insertState(head: book.head, text: book.text, needsPurge: needsPurge)
     for message in book.messages {
       try insertMessage(message)
     }
@@ -407,10 +448,13 @@ final class NotebookDatabase {
     }
   }
 
-  private func insertState(head: UUID, text: String) throws {
-    try withStatement("INSERT INTO notebook_state (id, head_id, text) VALUES (1, ?, ?);") { stmt in
+  private func insertState(head: UUID, text: String, needsPurge: Bool) throws {
+    try withStatement(
+      "INSERT INTO notebook_state (id, head_id, text, needs_purge) VALUES (1, ?, ?, ?);"
+    ) { stmt in
       try bindText(stmt, 1, head.uuidString)
       try bindText(stmt, 2, text)
+      try bindInt64(stmt, 3, needsPurge ? 1 : 0)
       try stepDone(stmt)
     }
   }
@@ -473,6 +517,9 @@ final class NotebookDatabase {
     do { try execute("VACUUM;") } catch { firstError = firstError ?? error }
     do { try truncateWAL() } catch { firstError = firstError ?? error }
     if let firstError { throw firstError }
+    try execute("UPDATE notebook_state SET needs_purge = 0 WHERE id = 1;")
+    needsPurge = false
+    try? truncateWAL()
   }
 
   private func truncateWAL() throws {

@@ -354,7 +354,7 @@ private struct SearchMatchRow: View {
   }
 }
 
-private struct HistoryBadge: View {
+struct HistoryBadge: View {
   let title: String
   let color: Color
 
@@ -639,7 +639,7 @@ private struct RevisionDetailView: View {
   }
 }
 
-private struct DiffLineRow: View {
+struct DiffLineRow: View {
   let line: HistorySearch.DiffLine
 
   var body: some View {

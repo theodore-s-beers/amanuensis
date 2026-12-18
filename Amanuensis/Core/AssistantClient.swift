@@ -24,6 +24,37 @@ struct AssistantClient: Sendable {
     var errorDescription: String? { message }
   }
 
+  enum Progress: Sendable, Equatable {
+    case thinking
+    case runningTool(name: String, detail: String?)
+    case finalizing
+
+    var displayText: String {
+      switch self {
+      case .thinking:
+        return "Thinking…"
+      case .runningTool(let name, let detail):
+        switch name {
+        case "get_document": return "Reading document…"
+        case "get_selection": return "Checking selection…"
+        case "list_revisions": return "Checking revision history…"
+        case "get_revision": return "Reading earlier revision…"
+        case "diff_revisions": return "Comparing revisions…"
+        case "search_history":
+          if let detail, !detail.isEmpty {
+            return "Searching history for “\(detail)”…"
+          }
+          return "Searching history…"
+        case "propose_edits": return "Preparing edit proposal…"
+        case "propose_restore_revision": return "Preparing restore proposal…"
+        default: return "Working…"
+        }
+      case .finalizing:
+        return "Finishing response…"
+      }
+    }
+  }
+
   private struct ToolCall: Codable, Sendable {
     struct FunctionCall: Codable, Sendable {
       let name: String
@@ -207,15 +238,22 @@ struct AssistantClient: Sendable {
     self.transport = transport
   }
 
-  func reply(in book: Notebook, selection: NSRange) async throws -> Message {
+  func reply(
+    in book: Notebook,
+    selection: NSRange,
+    onProgress: (@Sendable (Progress) -> Void)? = nil
+  ) async throws -> Message {
     var runner = AgentToolRunner(book: book, selection: selection)
     var turns = buildInitialTurns(book: book, selection: selection)
 
     for _ in 0..<maxToolRounds {
+      try Task.checkCancellation()
+      onProgress?(.thinking)
       let assistantMessage = try await sendCompletion(
         turns: turns,
         tools: AgentToolRunner.definitions,
         toolChoice: "auto")
+      try Task.checkCancellation()
 
       if let calls = assistantMessage.toolCalls, !calls.isEmpty {
         turns.append(
@@ -225,9 +263,14 @@ struct AssistantClient: Sendable {
             toolCalls: calls,
             extraFields: assistantMessage.extraFields))
         for call in calls {
+          try Task.checkCancellation()
+          let detail = Self.toolProgressDetail(
+            name: call.function.name, argumentsJSON: call.function.arguments)
+          onProgress?(.runningTool(name: call.function.name, detail: detail))
           let result = runner.execute(
             name: call.function.name,
             argumentsJSON: call.function.arguments)
+          try Task.checkCancellation()
           turns.append(ChatMessage(role: "tool", content: result, toolCallID: call.id))
         }
         continue
@@ -237,10 +280,13 @@ struct AssistantClient: Sendable {
     }
 
     // Tool round limit reached: keep tools declared for history validity and disable further calls.
+    try Task.checkCancellation()
+    onProgress?(.finalizing)
     let finalMessage = try await sendCompletion(
       turns: turns,
       tools: AgentToolRunner.definitions,
       toolChoice: "none")
+    try Task.checkCancellation()
     return try finalizeMessage(content: finalMessage.content, proposal: runner.stagedProposal)
   }
 
@@ -322,7 +368,14 @@ struct AssistantClient: Sendable {
     request.httpBody = try JSONEncoder().encode(
       Request(model: model, messages: turns, tools: tools, toolChoice: toolChoice))
 
-    let (data, response) = try await transport(request)
+    let data: Data
+    let response: URLResponse
+    do {
+      (data, response) = try await transport(request)
+    } catch let error as URLError where error.code == .cancelled {
+      throw CancellationError()
+    }
+    try Task.checkCancellation()
     guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
       let status = (response as? HTTPURLResponse)?.statusCode ?? 0
       if let detail = (try? JSONDecoder().decode(ErrorBody.self, from: data))?.message,
@@ -346,6 +399,25 @@ struct AssistantClient: Sendable {
       throw Failure(message: "The provider returned an empty response.")
     }
     return message
+  }
+
+  private static func toolProgressDetail(name: String, argumentsJSON: String) -> String? {
+    guard name == "search_history" else { return nil }
+    struct SearchQueryArgs: Decodable { let query: String? }
+    guard let data = argumentsJSON.data(using: .utf8),
+      let args = try? JSONDecoder().decode(SearchQueryArgs.self, from: data),
+      let raw = args.query
+    else {
+      return nil
+    }
+    let cleaned = raw
+      .replacingOccurrences(of: "\r", with: " ")
+      .replacingOccurrences(of: "\n", with: " ")
+      .split(whereSeparator: { $0.isWhitespace })
+      .joined(separator: " ")
+    guard !cleaned.isEmpty else { return nil }
+    if cleaned.count <= 28 { return cleaned }
+    return String(cleaned.prefix(27)) + "…"
   }
 
   private func finalizeMessage(content: String?, proposal: Proposal?) throws -> Message {

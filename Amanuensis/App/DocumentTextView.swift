@@ -79,8 +79,18 @@ final class DocumentEditorController: ObservableObject {
   }
 
   @discardableResult
-  func applyProposal(_ proposal: Proposal, in store: EditorStore) -> Bool {
+  func applyProposal(
+    _ proposal: Proposal,
+    messageID: UUID? = nil,
+    in store: EditorStore
+  ) -> Bool {
+    if let messageID, !store.book.messages.contains(where: { $0.id == messageID }) {
+      return false
+    }
     guard commitCompositionIfNeeded() else { return false }
+    if let messageID, !store.book.messages.contains(where: { $0.id == messageID }) {
+      return false
+    }
     guard store.commit(proposal.edits, base: proposal.base, origin: .assistant) else {
       return false
     }

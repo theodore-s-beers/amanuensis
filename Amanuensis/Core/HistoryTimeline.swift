@@ -279,6 +279,10 @@ enum HistoryTimeline {
     let snippet: String
   }
 
+  static func snippet(for edits: [Edit]) -> String {
+    summarize(edits: edits, isRoot: false).snippet
+  }
+
   private static func summarize(edits: [Edit], isRoot: Bool) -> EditSummary {
     if isRoot && edits.isEmpty {
       return EditSummary(bytesInserted: 0, bytesRemoved: 0, snippet: "Empty document")

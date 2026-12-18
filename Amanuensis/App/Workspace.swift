@@ -8,9 +8,12 @@ struct Workspace: View {
   @State private var page: Page = .split
   @State private var settings = false
   @State private var history = false
+  @State private var clearingConversation = false
   @State private var deleting = false
-  @State private var sending = false
+  @State private var previewedProposal: PreviewedProposal?
   @FocusState private var assistantFocused: Bool
+
+  private var sending: Bool { store.isSendingAssistantRequest }
 
   init(store: EditorStore, editor: DocumentEditorController? = nil) {
     self.store = store
@@ -79,6 +82,17 @@ struct Workspace: View {
               history = true
             }
             Button("Assistant settings", systemImage: "key") { settings = true }
+            Divider()
+            if store.needsDataPurge {
+              Button("Finish purging deleted data", systemImage: "eraser") {
+                store.finishPendingPurge()
+              }
+              .disabled(sending)
+            }
+            Button("Clear conversation", systemImage: "eraser", role: .destructive) {
+              clearingConversation = true
+            }
+            .disabled(sending || store.book.messages.isEmpty)
             Button("Delete document and history", role: .destructive) { deleting = true }
               .disabled(sending)
           } label: {
@@ -98,6 +112,25 @@ struct Workspace: View {
         SettingsView(provider: Provider(rawValue: provider) ?? .openAI)
       }
       .sheet(isPresented: $history) { HistoryView(store: store) }
+      .sheet(item: $previewedProposal) { item in
+        ProposalPreviewSheet(
+          store: store, editor: editor, messageID: item.id, proposal: item.proposal)
+      }
+      .onChange(of: store.conversationGeneration) { _, _ in
+        if let item = previewedProposal,
+          !store.book.messages.contains(where: { $0.id == item.id })
+        {
+          previewedProposal = nil
+        }
+      }
+      .confirmationDialog(
+        "Clear the assistant conversation? Your document and revision history will not be affected.",
+        isPresented: $clearingConversation, titleVisibility: .visible
+      ) {
+        Button("Clear conversation", role: .destructive) {
+          store.clearConversation()
+        }
+      }
       .confirmationDialog(
         "Permanently delete this document, every revision, and its conversation?",
         isPresented: $deleting, titleVisibility: .visible
@@ -113,7 +146,9 @@ struct Workspace: View {
       }
       .alert(
         "Amanuensis",
-        isPresented: Binding(get: { store.error != nil }, set: { if !$0 { store.error = nil } })
+        isPresented: Binding(
+          get: { store.error != nil && previewedProposal == nil },
+          set: { if !$0 { store.error = nil } })
       ) {
         Button("OK") { store.error = nil }
       } message: {
@@ -176,23 +211,23 @@ struct Workspace: View {
                 Text(message.fromWriter ? "You" : "Assistant").font(.caption.bold())
                 Text(message.text).textSelection(.enabled)
                 if let proposal = message.proposal {
-                  ForEach(Array(proposal.edits.enumerated()), id: \.offset) { _, edit in
-                    VStack(alignment: .leading, spacing: 2) {
-                      if !edit.removed.isEmpty {
-                        Text(edit.removed).strikethrough().foregroundStyle(.secondary)
+                  ProposalCard(
+                    store: store,
+                    messageID: message.id,
+                    proposal: proposal,
+                    onPreview: {
+                      guard store.book.messages.contains(where: { $0.id == message.id }) else {
+                        return
                       }
-                      if !edit.inserted.isEmpty {
-                        Text(edit.inserted).foregroundStyle(.tint)
+                      guard editor.commitCompositionIfNeeded() else { return }
+                      guard store.book.messages.contains(where: { $0.id == message.id }) else {
+                        return
                       }
-                    }
-                  }
-                  Button(
-                    proposal.base == store.book.head
-                      ? (proposal.edits.count == 1 ? "Apply edit" : "Apply edits")
-                      : "Earlier proposal"
-                  ) {
-                    editor.applyProposal(proposal, in: store)
-                  }.disabled(proposal.base != store.book.head)
+                      previewedProposal = PreviewedProposal(id: message.id, proposal: proposal)
+                    },
+                    onApply: {
+                      editor.applyProposal(proposal, messageID: message.id, in: store)
+                    })
                 }
               }.id(message.id)
             }
@@ -214,13 +249,26 @@ struct Workspace: View {
           }.accessibilityLabel("Clear selection context")
         }
       }
+      if sending {
+        HStack(spacing: 8) {
+          ProgressView().controlSize(.small)
+          Text(store.assistantStatus ?? AssistantClient.Progress.thinking.displayText)
+            .font(.caption)
+            .foregroundStyle(.secondary)
+            .lineLimit(1)
+          Spacer()
+        }
+      }
       HStack {
         TextField("Message the assistant", text: $draft, axis: .vertical)
           .lineLimit(1...3).textFieldStyle(.roundedBorder).focused($assistantFocused)
         if sending {
-          ProgressView()
+          Button("Cancel", systemImage: "stop.circle.fill") { store.cancelAssistantRequest() }
+            .labelStyle(.iconOnly).font(.title2)
+            .tint(.red)
+            .accessibilityLabel("Cancel assistant request")
         } else {
-          Button("Send", systemImage: "arrow.up.circle.fill") { Task { await send() } }
+          Button("Send", systemImage: "arrow.up.circle.fill") { startSend() }
             .labelStyle(.iconOnly).font(.title2)
             .disabled(draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
         }
@@ -228,7 +276,7 @@ struct Workspace: View {
     }.padding(.horizontal).padding(.vertical, 8)
   }
 
-  @MainActor private func send() async {
+  @MainActor private func startSend() {
     guard !sending else { return }
     guard editor.commitCompositionIfNeeded() else { return }
     let provider = Provider(rawValue: self.provider) ?? .openAI
@@ -241,15 +289,11 @@ struct Workspace: View {
       }
       let prompt = draft
       let range = editor.assistantSelectionRange(in: store)
-      guard store.appendMessage(Message(fromWriter: true, text: prompt)) else {
-        return
+      if store.sendAssistantMessage(
+        prompt: prompt, selection: range, provider: provider, model: model, key: key)
+      {
+        draft = ""
       }
-      draft = ""
-      sending = true
-      defer { sending = false }
-      let reply = try await AssistantClient(provider: provider, model: model, key: key)
-        .reply(in: store.book, selection: range)
-      store.appendMessage(reply)
     } catch { store.error = error.localizedDescription }
   }
 }
