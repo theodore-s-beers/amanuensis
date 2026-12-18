@@ -2,18 +2,20 @@ import SwiftUI
 
 struct Workspace: View {
   @ObservedObject var store: EditorStore
+  @StateObject private var editor: DocumentEditorController
   @AppStorage("provider") private var provider = Provider.openAI.rawValue
   @State private var draft = ""
   @State private var page: Page = .split
-  @State private var selectedPassage: (revision: UUID, range: NSRange)?
-  @State private var pendingCursor: (token: UUID, range: NSRange)?
-  @StateObject private var editorController = DocumentEditorController()
-  @State private var documentFocused = false
   @State private var settings = false
   @State private var history = false
   @State private var deleting = false
   @State private var sending = false
   @FocusState private var assistantFocused: Bool
+
+  init(store: EditorStore, editor: DocumentEditorController? = nil) {
+    self.store = store
+    _editor = StateObject(wrappedValue: editor ?? DocumentEditorController())
+  }
 
   private enum Page: String, CaseIterable {
     case document = "Document"
@@ -60,10 +62,10 @@ struct Workspace: View {
       .toolbar {
         ToolbarItemGroup(placement: .topBarLeading) {
           Button("Undo", systemImage: "arrow.uturn.backward") {
-            performUndo()
+            editor.performUndo(in: store)
           }.disabled(!store.canUndo)
           Button("Redo", systemImage: "arrow.uturn.forward") {
-            performRedo()
+            editor.performRedo(in: store)
           }.disabled(!store.canRedo)
         }
         ToolbarItem(placement: .topBarTrailing) {
@@ -73,7 +75,7 @@ struct Workspace: View {
             }
             Divider()
             Button("Revision history", systemImage: "clock") {
-              guard editorController.commitCompositionIfNeeded() else { return }
+              guard editor.commitCompositionIfNeeded() else { return }
               history = true
             }
             Button("Assistant settings", systemImage: "key") { settings = true }
@@ -86,7 +88,7 @@ struct Workspace: View {
         ToolbarItemGroup(placement: .keyboard) {
           Spacer()
           Button("Done") {
-            documentFocused = false
+            editor.documentFocused = false
             assistantFocused = false
           }
         }
@@ -104,9 +106,7 @@ struct Workspace: View {
           let previousHead = store.book.head
           store.reset()
           if store.book.head != previousHead {
-            let zero = NSRange(location: 0, length: 0)
-            selectedPassage = (store.book.head, zero)
-            pendingCursor = (UUID(), zero)
+            editor.resetCursor(for: store.book.head)
             draft = ""
           }
         }
@@ -128,7 +128,7 @@ struct Workspace: View {
     if next == .document {
       assistantFocused = false
     } else if next == .assistant {
-      documentFocused = false
+      editor.documentFocused = false
     }
     withAnimation(reduceMotion ? nil : .easeOut(duration: 0.22)) { page = next }
   }
@@ -138,35 +138,25 @@ struct Workspace: View {
       text: store.book.text,
       revision: store.book.head,
       isEditable: !store.locked,
-      isFocused: $documentFocused,
-      controller: editorController,
-      pendingCursor: pendingCursor,
+      isFocused: $editor.documentFocused,
+      controller: editor,
+      pendingCursor: editor.pendingCursor,
       onCommit: { base, editHint, resultingText, postCaretUTF8, preCaretUTF8 in
-        guard base == store.book.head else { return nil }
-        let edit =
-          editHint
-          ?? Edit.between(store.book.text, resultingText, preferredEndUTF8: postCaretUTF8)
-        guard
-          store.commit(
-            [edit],
-            base: base,
-            origin: .writer,
-            preEditCursorUTF8: preCaretUTF8,
-            postEditCursorUTF8: postCaretUTF8)
-        else {
-          return nil
-        }
-        return store.book.head
+        editor.commitEditorChange(
+          in: store,
+          base: base,
+          editHint: editHint,
+          resultingText: resultingText,
+          postCaretUTF8: postCaretUTF8,
+          preCaretUTF8: preCaretUTF8)
       },
       onSelectionChange: { revision, range in
-        if revision == store.book.head {
-          selectedPassage = (revision, range)
-        }
+        editor.updateSelection(in: store, revision: revision, range: range)
       },
-      onUndo: { performUndo() },
-      onRedo: { performRedo() }
+      onUndo: { editor.performUndo(in: store) },
+      onRedo: { editor.performRedo(in: store) }
     )
-    .onChange(of: documentFocused) { _, focused in
+    .onChange(of: editor.documentFocused) { _, focused in
       if focused { assistantFocused = false }
     }
   }
@@ -201,16 +191,7 @@ struct Workspace: View {
                       ? (proposal.edits.count == 1 ? "Apply edit" : "Apply edits")
                       : "Earlier proposal"
                   ) {
-                    guard editorController.commitCompositionIfNeeded() else { return }
-                    if store.commit(proposal.edits, base: proposal.base, origin: .assistant),
-                      let lastEdit = proposal.edits.last
-                    {
-                      let cursor = UndoGrouping.utf16CursorRange(
-                        forUTF8Offset: lastEdit.offset + lastEdit.inserted.utf8.count,
-                        in: store.book.text)
-                      selectedPassage = (store.book.head, cursor)
-                      pendingCursor = (UUID(), cursor)
-                    }
+                    editor.applyProposal(proposal, in: store)
                   }.disabled(proposal.base != store.book.head)
                 }
               }.id(message.id)
@@ -220,14 +201,14 @@ struct Workspace: View {
           if let id { proxy.scrollTo(id, anchor: .bottom) }
         }
       }
-      if let selectedText = activeSelectedText {
+      if let selectedText = editor.activeSelectedText(in: store) {
         HStack(spacing: 6) {
           Image(systemName: "selection.pin.in.out").foregroundStyle(.secondary)
           Text("Selection in context (\(selectedText.count) chars)")
             .font(.caption).foregroundStyle(.secondary)
           Spacer()
           Button {
-            selectedPassage = nil
+            editor.selectedPassage = nil
           } label: {
             Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary)
           }.accessibilityLabel("Clear selection context")
@@ -247,37 +228,9 @@ struct Workspace: View {
     }.padding(.horizontal).padding(.vertical, 8)
   }
 
-  private var activeSelectedText: String? {
-    guard
-      let passage = selectedPassage,
-      passage.revision == store.book.head,
-      passage.range.length > 0,
-      let range = Range(passage.range, in: store.book.text)
-    else {
-      return nil
-    }
-    return String(store.book.text[range])
-  }
-
-  private func performUndo() {
-    guard editorController.commitCompositionIfNeeded() else { return }
-    if let cursor = store.undo() {
-      selectedPassage = (store.book.head, cursor)
-      pendingCursor = (UUID(), cursor)
-    }
-  }
-
-  private func performRedo() {
-    guard editorController.commitCompositionIfNeeded() else { return }
-    if let cursor = store.redo() {
-      selectedPassage = (store.book.head, cursor)
-      pendingCursor = (UUID(), cursor)
-    }
-  }
-
   @MainActor private func send() async {
     guard !sending else { return }
-    guard editorController.commitCompositionIfNeeded() else { return }
+    guard editor.commitCompositionIfNeeded() else { return }
     let provider = Provider(rawValue: self.provider) ?? .openAI
     do {
       let key = try Credentials.read(provider)
@@ -287,9 +240,7 @@ struct Workspace: View {
         return
       }
       let prompt = draft
-      let range =
-        selectedPassage.flatMap { $0.revision == store.book.head ? $0.range : nil }
-        ?? NSRange(location: 0, length: 0)
+      let range = editor.assistantSelectionRange(in: store)
       guard store.appendMessage(Message(fromWriter: true, text: prompt)) else {
         return
       }

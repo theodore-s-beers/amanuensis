@@ -14,6 +14,7 @@ final class EditorStore: ObservableObject {
   @Published private(set) var book = Notebook()
   @Published var error: String?
   @Published var locked = false
+
   private var database: NotebookDatabase?
   private var redoTrail: [UUID: UUID] = [:]
   private var preEditCursorUTF8: [UUID: Int] = [:]
@@ -22,18 +23,22 @@ final class EditorStore: ObservableObject {
   var canUndo: Bool { book.current.parent != nil }
   var canRedo: Bool { !book.children.isEmpty }
 
-  init() {
-    let dbURL = URL.applicationSupportDirectory.appending(path: "notebook.sqlite")
-    let legacyURL = URL.applicationSupportDirectory.appending(path: "notebook.json")
+  init(directory: URL = URL.applicationSupportDirectory) {
+    let databaseURL = directory.appending(path: "notebook.sqlite")
+    let legacyJSONURL = directory.appending(path: "notebook.json")
     do {
       let (database, loaded) = try NotebookDatabase.open(
-        url: dbURL, migratingLegacyJSON: legacyURL)
+        url: databaseURL, migratingLegacyJSON: legacyJSONURL)
       self.database = database
       book = loaded
     } catch {
       self.error = error.localizedDescription
       locked = true
     }
+  }
+
+  func close() {
+    database = nil
   }
 
   @discardableResult

@@ -3,11 +3,101 @@ import UIKit
 
 @MainActor
 final class DocumentEditorController: ObservableObject {
+  @Published var selectedPassage: (revision: UUID, range: NSRange)?
+  @Published var pendingCursor: (token: UUID, range: NSRange)?
+  @Published var documentFocused = false
+
   fileprivate var commitAction: (() -> Bool)?
 
   @discardableResult
   func commitCompositionIfNeeded() -> Bool {
     commitAction?() ?? true
+  }
+
+  func assistantSelectionRange(in store: EditorStore) -> NSRange {
+    selectedPassage.flatMap { $0.revision == store.book.head ? $0.range : nil }
+      ?? NSRange(location: 0, length: 0)
+  }
+
+  func activeSelectedText(in store: EditorStore) -> String? {
+    guard
+      let passage = selectedPassage,
+      passage.revision == store.book.head,
+      passage.range.length > 0,
+      let range = Range(passage.range, in: store.book.text)
+    else {
+      return nil
+    }
+    return String(store.book.text[range])
+  }
+
+  func commitEditorChange(
+    in store: EditorStore,
+    base: UUID,
+    editHint: Edit?,
+    resultingText: String,
+    postCaretUTF8: Int?,
+    preCaretUTF8: Int?
+  ) -> UUID? {
+    guard base == store.book.head else { return nil }
+    let edit =
+      editHint
+      ?? Edit.between(store.book.text, resultingText, preferredEndUTF8: postCaretUTF8)
+    guard
+      store.commit(
+        [edit],
+        base: base,
+        origin: .writer,
+        preEditCursorUTF8: preCaretUTF8,
+        postEditCursorUTF8: postCaretUTF8)
+    else {
+      return nil
+    }
+    return store.book.head
+  }
+
+  func updateSelection(in store: EditorStore, revision: UUID, range: NSRange) {
+    if revision == store.book.head {
+      selectedPassage = (revision, range)
+    }
+  }
+
+  func performUndo(in store: EditorStore) {
+    guard commitCompositionIfNeeded() else { return }
+    if let cursor = store.undo() {
+      selectedPassage = (store.book.head, cursor)
+      pendingCursor = (UUID(), cursor)
+    }
+  }
+
+  func performRedo(in store: EditorStore) {
+    guard commitCompositionIfNeeded() else { return }
+    if let cursor = store.redo() {
+      selectedPassage = (store.book.head, cursor)
+      pendingCursor = (UUID(), cursor)
+    }
+  }
+
+  @discardableResult
+  func applyProposal(_ proposal: Proposal, in store: EditorStore) -> Bool {
+    guard commitCompositionIfNeeded() else { return false }
+    guard store.commit(proposal.edits, base: proposal.base, origin: .assistant) else {
+      return false
+    }
+    if let lastEdit = proposal.edits.last {
+      let cursor = UndoGrouping.utf16CursorRange(
+        forUTF8Offset: lastEdit.offset + lastEdit.inserted.utf8.count,
+        in: store.book.text)
+      selectedPassage = (store.book.head, cursor)
+      pendingCursor = (UUID(), cursor)
+    }
+    return true
+  }
+
+  func resetCursor(for head: UUID) {
+    let zero = NSRange(location: 0, length: 0)
+    selectedPassage = (head, zero)
+    pendingCursor = (UUID(), zero)
   }
 }
 
@@ -72,20 +162,22 @@ struct DocumentTextView: UIViewRepresentable {
     }
 
     // Drive first responder only when SwiftUI explicitly changes the bound focus value.
+    // Dispatch asynchronously so UIKit's delegate callbacks (composition commit, selection,
+    // focus) never publish ObservableObject changes synchronously inside updateUIView.
     if isFocused != coordinator.lastSeenBoundFocus {
       coordinator.lastSeenBoundFocus = isFocused
-      let revisionBeforeFocusChange = coordinator.lastSyncedRevision
-      if isFocused {
-        if isEditable && !textView.isFirstResponder && textView.window != nil {
-          textView.becomeFirstResponder()
+      let targetFocus = isFocused
+      DispatchQueue.main.async { [weak textView, weak coordinator] in
+        guard let textView, let coordinator, coordinator.parent.isFocused == targetFocus else {
+          return
         }
-      } else if textView.isFirstResponder {
-        textView.resignFirstResponder()
-      }
-      // If resigning synchronously committed a composition and advanced the revision,
-      // skip applying this now-stale SwiftUI snapshot and wait for the updated pass.
-      if coordinator.lastSyncedRevision != revisionBeforeFocusChange {
-        return
+        if targetFocus {
+          if coordinator.parent.isEditable && !textView.isFirstResponder && textView.window != nil {
+            textView.becomeFirstResponder()
+          }
+        } else if textView.isFirstResponder {
+          textView.resignFirstResponder()
+        }
       }
     }
 
