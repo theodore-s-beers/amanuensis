@@ -128,6 +128,130 @@ struct AgentToolsTests {
     #expect(!nfcMatch.inCurrentDocument)
     #expect(nfdMatch.inCurrentDocument)
 
+    // Case-insensitive search must treat NFC and NFD canonically identically for ASCII queries too.
+    var nfcOnly = Notebook()
+    try nfcOnly.commit([.between("", nfc)], base: nfcOnly.head, origin: .writer)
+    var nfdOnly = Notebook()
+    try nfdOnly.commit([.between("", nfd)], base: nfdOnly.head, origin: .writer)
+
+    for (query, shouldMatch) in [
+      ("caf", true),
+      ("cafe", false),
+      ("CAFE", false),
+      ("e", false),
+      ("caf\u{00E9}", true),
+      ("cafe\u{0301}", true),
+    ] {
+      let mNFC = try HistorySearch.search(query: query, in: nfcOnly).matches
+      let mNFD = try HistorySearch.search(query: query, in: nfdOnly).matches
+      #expect(!mNFC.isEmpty == shouldMatch)
+      #expect(!mNFD.isEmpty == shouldMatch)
+    }
+
+    // Appending a combining acute accent to "cafe" turns it into "café", deleting the "cafe" match.
+    var combiningEditBook = Notebook()
+    try combiningEditBook.commit([.between("", "cafe")], base: combiningEditBook.head, origin: .writer)
+    let plainCafeRev = combiningEditBook.head
+    try combiningEditBook.commit(
+      [Edit(offset: 4, removed: "", inserted: "\u{0301}")],
+      base: plainCafeRev, origin: .writer)
+    let accentRev = combiningEditBook.head
+
+    let cafeMatches = try HistorySearch.search(query: "cafe", in: combiningEditBook).matches
+    #expect(cafeMatches.count == 1)
+    #expect(cafeMatches[0].text == "cafe")
+    #expect(cafeMatches[0].lastPresentRevisionID == plainCafeRev)
+    #expect(cafeMatches[0].deletedInRevisionID == accentRev)
+    #expect(!cafeMatches[0].inCurrentDocument)
+
+    let accentedMatches = try HistorySearch.search(query: "caf\u{00E9}", in: combiningEditBook).matches
+    #expect(accentedMatches.count == 1)
+    #expect(accentedMatches[0].lastPresentRevisionID == accentRev)
+    #expect(accentedMatches[0].inCurrentDocument)
+
+    // Nearby match on an adjacent line must not suppress deletions or new matches on the edited line.
+    var adjacentCafe = Notebook()
+    try adjacentCafe.commit([.between("", "a cafe\n")], base: adjacentCafe.head, origin: .writer)
+    try adjacentCafe.commit(
+      [.between("a cafe\n", "a cafe\ncafe")], base: adjacentCafe.head, origin: .writer)
+    let secondLineCafeRev = adjacentCafe.head
+    try adjacentCafe.commit(
+      [Edit(offset: adjacentCafe.text.utf8.count, removed: "", inserted: "\u{0301}")],
+      base: secondLineCafeRev, origin: .writer)
+    let accentSecondLineRev = adjacentCafe.head
+
+    let adjacentCafeMatches = try HistorySearch.search(query: "cafe", in: adjacentCafe).matches
+    let deletedLine2Cafe = try #require(adjacentCafeMatches.first { $0.text == "cafe" })
+    #expect(deletedLine2Cafe.lastPresentRevisionID == secondLineCafeRev)
+    #expect(deletedLine2Cafe.deletedInRevisionID == accentSecondLineRev)
+    #expect(deletedLine2Cafe.startLine == 2)
+    #expect(!deletedLine2Cafe.inCurrentDocument)
+    #expect(adjacentCafeMatches.contains { $0.text == "a cafe" && $0.inCurrentDocument })
+
+    // Same isolation check for pure ASCII across adjacent lines.
+    var adjacentASCII = Notebook()
+    try adjacentASCII.commit(
+      [.between("", "cedar tree\n")], base: adjacentASCII.head, origin: .writer)
+    try adjacentASCII.commit(
+      [.between("cedar tree\n", "cedar tree\nceda")], base: adjacentASCII.head, origin: .writer)
+    try adjacentASCII.commit(
+      [.between("cedar tree\nceda", "cedar tree\ncedar")], base: adjacentASCII.head, origin: .writer)
+    let line2CedarRev = adjacentASCII.head
+    try adjacentASCII.commit(
+      [.between("cedar tree\ncedar", "cedar tree\ncedar grove")],
+      base: line2CedarRev, origin: .writer)
+
+    let adjacentCedarMatches = try HistorySearch.search(query: "cedar", in: adjacentASCII).matches
+    let line2Cedar = try #require(adjacentCedarMatches.first { $0.text == "cedar" })
+    #expect(line2Cedar.lastPresentRevisionID == line2CedarRev)
+    #expect(line2Cedar.startLine == 2)
+    #expect(adjacentCedarMatches.contains { $0.text == "cedar grove" && $0.inCurrentDocument })
+
+    // ASCII queries must also track historical deletions of equivalent Unicode ligature text
+    // whose UTF-8 byte length exceeds the ASCII query's byte count.
+    var ligatureBook = Notebook()
+    try ligatureBook.commit(
+      [.between("", "the \u{FB01}rst \u{FB02}oo")], base: ligatureBook.head, origin: .writer)
+    try ligatureBook.commit(
+      [.between(ligatureBook.text, "the \u{FB01}rst \u{FB02}oor")],
+      base: ligatureBook.head, origin: .writer)
+    let ligatureMatchRev = ligatureBook.head
+    let beforeSpace = try HistorySearch.search(query: "the first floor", in: ligatureBook).matches
+    #expect(beforeSpace.count == 1)
+    #expect(beforeSpace[0].inCurrentDocument)
+
+    try ligatureBook.commit(
+      [.between(ligatureBook.text, "the \u{FB01}rst \u{FB02}oo r")],
+      base: ligatureMatchRev, origin: .writer)
+    let ligatureBreakRev = ligatureBook.head
+
+    let afterSpace = try HistorySearch.search(query: "the first floor", in: ligatureBook).matches
+    #expect(afterSpace.count == 1)
+    #expect(afterSpace[0].text == "the \u{FB01}rst \u{FB02}oor")
+    #expect(afterSpace[0].lastPresentRevisionID == ligatureMatchRev)
+    #expect(afterSpace[0].deletedInRevisionID == ligatureBreakRev)
+    #expect(!afterSpace[0].inCurrentDocument)
+
+    // Removing a non-ASCII accent ("cedar café" -> "cedar cafe") must produce identical
+    // deletion status regardless of NFC vs NFD encoding, without falsely marking surviving
+    // substrings as deleted due to an asymmetric search window.
+    for original in ["cedar caf\u{00E9}", "cedar cafe\u{0301}"] {
+      var accentDropBook = Notebook()
+      try accentDropBook.commit([.between("", original)], base: accentDropBook.head, origin: .writer)
+      let origRev = accentDropBook.head
+      try accentDropBook.commit(
+        [.between(original, "cedar cafe")], base: origRev, origin: .writer)
+
+      for query in ["cedar", "cedar caf", "caf"] {
+        let matches = try HistorySearch.search(query: query, in: accentDropBook).matches
+        let historical = try #require(matches.first { Array($0.text.utf8) == Array(original.utf8) })
+        #expect(historical.lastPresentRevisionID == origRev)
+        #expect(historical.deletedInRevisionID == nil)
+        #expect(!historical.inCurrentDocument)
+        #expect(matches.contains { $0.text == "cedar cafe" && $0.inCurrentDocument })
+      }
+    }
+
     // Regression: CRLF documents split into distinct lines everywhere.
     var crlfBook = Notebook()
     try crlfBook.commit(

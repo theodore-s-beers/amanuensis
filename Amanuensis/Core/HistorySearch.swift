@@ -300,19 +300,24 @@ enum HistorySearch {
       var nextDeletionBurst: DeletionBurst? = nil
       var nextLineSpan: (start: Int, end: Int)? = nil
       if let parentID = revision.parent {
-        guard let parentBuffer = activeBytes[parentID] else {
-          throw NotebookError.invalidHistory
-        }
+        let parentBuffer: [UInt8]
         let parentBurst = activeDeletionBurst[parentID]
         let parentLineSpan = activeLineSpan[parentID]
         let remaining = (remainingChildren[parentID] ?? 1) - 1
         if remaining == 0 {
           remainingChildren.removeValue(forKey: parentID)
-          activeBytes.removeValue(forKey: parentID)
+          guard let owned = activeBytes.removeValue(forKey: parentID) else {
+            throw NotebookError.invalidHistory
+          }
+          parentBuffer = owned
           activeDeletionBurst.removeValue(forKey: parentID)
           activeLineSpan.removeValue(forKey: parentID)
         } else {
           remainingChildren[parentID] = remaining
+          guard let shared = activeBytes[parentID] else {
+            throw NotebookError.invalidHistory
+          }
+          parentBuffer = shared
         }
         running = parentBuffer
 
@@ -328,8 +333,12 @@ enum HistorySearch {
           let editOldEnd = editStart + removedLen
           let editNewEnd = editStart + insertedLen
 
-          let beforeLo = scalarFloor(running, editStart - matcher.margin)
-          let beforeHi = scalarCeil(running, editOldEnd + matcher.margin)
+          let insertedHasNonASCII = edit.inserted.utf8.contains { $0 >= 0x80 }
+          let (beforeLo, beforeHi) = clampedWindow(
+            in: running, start: editStart, end: editOldEnd,
+            margin: matcher.margin, unicodeMargin: matcher.unicodeMargin,
+            forceUnicodeMargin: insertedHasNonASCII,
+            stopAtNewline: !queryContainsNewline)
           let beforeRanges = matcher.matchRanges(in: running, lo: beforeLo, hi: beforeHi)
 
           // Capture the pre-edit matching line on any removal/replacement, while only continuing
@@ -361,13 +370,13 @@ enum HistorySearch {
           let beforeOverlaps =
             removedLen > 0
             && beforeRanges.contains { rangeOverlaps($0, editStart..<editOldEnd) }
-          let beforeMatches: [LineMatch] =
-            beforeRanges.isEmpty ? [] : extractLineMatches(in: running, ranges: beforeRanges)
 
           try edit.apply(to: &running)
 
-          let afterLo = scalarFloor(running, editStart - matcher.margin)
-          let afterHi = scalarCeil(running, editNewEnd + matcher.margin)
+          // Reuse the exact same surrounding context before and after the edit so removing or
+          // inserting non-ASCII bytes cannot asymmetrically shrink or grow the search window.
+          let afterLo = beforeLo
+          let afterHi = beforeHi + (insertedLen - removedLen)
           let afterRanges = matcher.matchRanges(in: running, lo: afterLo, hi: afterHi)
 
           var deletedKeysInThisRevision: Set<[UInt8]> = []
@@ -400,9 +409,16 @@ enum HistorySearch {
               var parentLineInfo: [[UInt8]: LineMatch] = [:]
               var finalLineInfo: [[UInt8]: LineMatch] = [:]
 
-              for match in beforeMatches {
-                delta[match.bytes, default: 0] -= 1
-                parentLineInfo[match.bytes] = match
+              if !beforeRanges.isEmpty {
+                // Reconstruct pre-edit matches lazily via edit.inverse to keep `running` uniquely
+                // referenced on the fast path while avoiding work on suppressed typing edits.
+                try edit.inverse.apply(to: &running)
+                let beforeMatches = extractLineMatches(in: running, ranges: beforeRanges)
+                try edit.apply(to: &running)
+                for match in beforeMatches {
+                  delta[match.bytes, default: 0] -= 1
+                  parentLineInfo[match.bytes] = match
+                }
               }
               if !afterRanges.isEmpty {
                 for match in extractLineMatches(in: running, ranges: afterRanges) {
@@ -854,24 +870,28 @@ enum HistorySearch {
   private struct QueryMatcher {
     private enum Mode {
       case exactBytes([UInt8])
-      case asciiCaseInsensitive([UInt8])
+      case asciiCaseInsensitive(lowerNeedle: [UInt8], query: String)
       case unicodeCaseInsensitive(String)
     }
 
     private let mode: Mode
     let margin: Int
+    let unicodeMargin: Int
 
     init(query: String, caseSensitive: Bool) {
       let utf8 = Array(query.utf8)
       if caseSensitive {
         mode = .exactBytes(utf8)
         margin = max(0, utf8.count - 1)
+        unicodeMargin = margin
       } else if utf8.allSatisfy({ $0 < 0x80 }) {
-        mode = .asciiCaseInsensitive(utf8.map(Self.asciiLower))
-        margin = max(0, utf8.count - 1)
+        mode = .asciiCaseInsensitive(lowerNeedle: utf8.map(Self.asciiLower), query: query)
+        margin = utf8.count
+        unicodeMargin = max(utf8.count * 3, 16)
       } else {
         mode = .unicodeCaseInsensitive(query)
         margin = max(utf8.count * 3, 16)
+        unicodeMargin = margin
       }
     }
 
@@ -880,22 +900,13 @@ enum HistorySearch {
       switch mode {
       case .exactBytes(let needle):
         return findExact(needle: needle, in: bytes, lo: lo, hi: hi)
-      case .asciiCaseInsensitive(let lowerNeedle):
-        return findASCIICaseInsensitive(lowerNeedle: lowerNeedle, in: bytes, lo: lo, hi: hi)
-      case .unicodeCaseInsensitive(let query):
-        let sliceText = String(decoding: bytes[lo..<hi], as: UTF8.self)
-        var results: [Range<Int>] = []
-        var cursor = sliceText.startIndex
-        while cursor < sliceText.endIndex,
-          let range = sliceText.range(
-            of: query, options: [.caseInsensitive], range: cursor..<sliceText.endIndex)
-        {
-          let startOffset = lo + sliceText.utf8.distance(from: sliceText.startIndex, to: range.lowerBound)
-          let endOffset = lo + sliceText.utf8.distance(from: sliceText.startIndex, to: range.upperBound)
-          results.append(startOffset..<endOffset)
-          cursor = range.upperBound
+      case .asciiCaseInsensitive(let lowerNeedle, let query):
+        if Self.isPureASCII(bytes, lo: lo, hi: hi) {
+          return findASCIICaseInsensitive(lowerNeedle: lowerNeedle, in: bytes, lo: lo, hi: hi)
         }
-        return results
+        return findUnicodeCaseInsensitive(query: query, in: bytes, lo: lo, hi: hi)
+      case .unicodeCaseInsensitive(let query):
+        return findUnicodeCaseInsensitive(query: query, in: bytes, lo: lo, hi: hi)
       }
     }
 
@@ -924,31 +935,33 @@ enum HistorySearch {
           i += 1
         }
         return false
-      case .asciiCaseInsensitive(let lowerNeedle):
-        let n = lowerNeedle.count
-        guard n > 0, hi - lo >= n else { return false }
-        let first = lowerNeedle[0]
-        let limit = hi - n
-        var i = lo
-        while i <= limit {
-          if Self.asciiLower(bytes[i]) == first {
-            var matched = true
-            var k = 1
-            while k < n {
-              if Self.asciiLower(bytes[i + k]) != lowerNeedle[k] {
-                matched = false
-                break
+      case .asciiCaseInsensitive(let lowerNeedle, let query):
+        if Self.isPureASCII(bytes, lo: lo, hi: hi) {
+          let n = lowerNeedle.count
+          guard n > 0, hi - lo >= n else { return false }
+          let first = lowerNeedle[0]
+          let limit = hi - n
+          var i = lo
+          while i <= limit {
+            if Self.asciiLower(bytes[i]) == first {
+              var matched = true
+              var k = 1
+              while k < n {
+                if Self.asciiLower(bytes[i + k]) != lowerNeedle[k] {
+                  matched = false
+                  break
+                }
+                k += 1
               }
-              k += 1
+              if matched { return true }
             }
-            if matched { return true }
+            i += 1
           }
-          i += 1
+          return false
         }
-        return false
+        return hasUnicodeCaseInsensitiveMatch(query: query, in: bytes, lo: lo, hi: hi)
       case .unicodeCaseInsensitive(let query):
-        let sliceText = String(decoding: bytes[lo..<hi], as: UTF8.self)
-        return sliceText.range(of: query, options: [.caseInsensitive]) != nil
+        return hasUnicodeCaseInsensitiveMatch(query: query, in: bytes, lo: lo, hi: hi)
       }
     }
 
@@ -1018,6 +1031,104 @@ enum HistorySearch {
       return results
     }
 
+    private func findUnicodeCaseInsensitive(
+      query: String, in bytes: [UInt8], lo: Int, hi: Int
+    ) -> [Range<Int>] {
+      let extendedLo = Self.expandClusterStart(bytes, lo)
+      let extendedHi = Self.expandClusterEnd(bytes, hi)
+      let sliceText = String(decoding: bytes[extendedLo..<extendedHi], as: UTF8.self)
+      var results: [Range<Int>] = []
+      var cursor = sliceText.startIndex
+      while cursor < sliceText.endIndex,
+        let range = sliceText.range(
+          of: query, options: [.caseInsensitive], range: cursor..<sliceText.endIndex)
+      {
+        let startOffset =
+          extendedLo + sliceText.utf8.distance(from: sliceText.startIndex, to: range.lowerBound)
+        let endOffset =
+          extendedLo + sliceText.utf8.distance(from: sliceText.startIndex, to: range.upperBound)
+        if startOffset < hi && endOffset > lo {
+          results.append(startOffset..<endOffset)
+        }
+        cursor = range.upperBound
+      }
+      return results
+    }
+
+    private func hasUnicodeCaseInsensitiveMatch(
+      query: String, in bytes: [UInt8], lo: Int, hi: Int
+    ) -> Bool {
+      let extendedLo = Self.expandClusterStart(bytes, lo)
+      let extendedHi = Self.expandClusterEnd(bytes, hi)
+      let sliceText = String(decoding: bytes[extendedLo..<extendedHi], as: UTF8.self)
+      var cursor = sliceText.startIndex
+      while cursor < sliceText.endIndex,
+        let range = sliceText.range(
+          of: query, options: [.caseInsensitive], range: cursor..<sliceText.endIndex)
+      {
+        let startOffset =
+          extendedLo + sliceText.utf8.distance(from: sliceText.startIndex, to: range.lowerBound)
+        let endOffset =
+          extendedLo + sliceText.utf8.distance(from: sliceText.startIndex, to: range.upperBound)
+        if startOffset >= lo && endOffset <= hi {
+          return true
+        }
+        cursor = range.upperBound
+      }
+      return false
+    }
+
+    private static func isPureASCII(_ bytes: [UInt8], lo: Int, hi: Int) -> Bool {
+      var i = lo
+      while i < hi {
+        if bytes[i] >= 0x80 { return false }
+        i += 1
+      }
+      return hi == bytes.count || bytes[hi] < 0x80
+    }
+
+    private static func expandClusterStart(_ bytes: [UInt8], _ index: Int) -> Int {
+      var i = max(0, min(index, bytes.count))
+      while i > 0 && i < bytes.count && bytes[i] >= 0x80,
+        let (scalar, _) = decodeScalar(in: bytes, at: i),
+        isClusterContinuation(scalar)
+      {
+        i = scalarFloor(bytes, i - 1)
+      }
+      return i
+    }
+
+    private static func expandClusterEnd(_ bytes: [UInt8], _ index: Int) -> Int {
+      var i = max(0, min(index, bytes.count))
+      while i < bytes.count && bytes[i] >= 0x80,
+        let (scalar, next) = decodeScalar(in: bytes, at: i),
+        isClusterContinuation(scalar)
+      {
+        i = next
+      }
+      return i
+    }
+
+    private static func decodeScalar(in bytes: [UInt8], at index: Int) -> (Unicode.Scalar, Int)? {
+      guard index >= 0 && index < bytes.count else { return nil }
+      let b0 = bytes[index]
+      if b0 < 0x80 {
+        return (Unicode.Scalar(b0), index + 1)
+      }
+      var decoder = UTF8()
+      var slice = bytes[index..<min(bytes.count, index + 4)].makeIterator()
+      if case .scalarValue(let scalar) = decoder.decode(&slice) {
+        return (scalar, index + UTF8.width(scalar))
+      }
+      return nil
+    }
+
+    private static func isClusterContinuation(_ scalar: Unicode.Scalar) -> Bool {
+      scalar.properties.canonicalCombiningClass != .notReordered
+        || scalar.properties.isGraphemeExtend
+        || scalar.value == 0x200D
+    }
+
     private static func asciiLower(_ byte: UInt8) -> UInt8 {
       (byte >= 65 && byte <= 90) ? (byte + 32) : byte
     }
@@ -1032,6 +1143,56 @@ enum HistorySearch {
     return text.utf8
       .split(separator: 0x0A, omittingEmptySubsequences: false)
       .map(Array.init)
+  }
+
+  private static func clampedWindow(
+    in bytes: [UInt8],
+    start: Int,
+    end: Int,
+    margin: Int,
+    unicodeMargin: Int,
+    forceUnicodeMargin: Bool,
+    stopAtNewline: Bool
+  ) -> (lo: Int, hi: Int) {
+    func bounds(for m: Int) -> (Int, Int) {
+      var lo = max(0, start - m)
+      var hi = min(bytes.count, end + m)
+      if stopAtNewline {
+        var i = start
+        while i > lo && bytes[i - 1] != 0x0A { i -= 1 }
+        lo = i
+        var j = end
+        while j < hi && bytes[j] != 0x0A { j += 1 }
+        hi = j
+      }
+      return (lo, hi)
+    }
+
+    if forceUnicodeMargin && unicodeMargin > margin {
+      let (lo, hi) = bounds(for: unicodeMargin)
+      return (scalarFloor(bytes, lo), scalarCeil(bytes, hi))
+    }
+
+    var (lo, hi) = bounds(for: margin)
+    if unicodeMargin > margin {
+      var sawNonASCII =
+        (lo > 0 && bytes[lo - 1] >= 0x80 && (!stopAtNewline || bytes[lo - 1] != 0x0A))
+        || (hi < bytes.count && bytes[hi] >= 0x80)
+      if !sawNonASCII {
+        var k = lo
+        while k < hi {
+          if bytes[k] >= 0x80 {
+            sawNonASCII = true
+            break
+          }
+          k += 1
+        }
+      }
+      if sawNonASCII {
+        (lo, hi) = bounds(for: unicodeMargin)
+      }
+    }
+    return (scalarFloor(bytes, lo), scalarCeil(bytes, hi))
   }
 
   private static func scalarFloor(_ bytes: [UInt8], _ index: Int) -> Int {
