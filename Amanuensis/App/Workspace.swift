@@ -11,6 +11,7 @@ struct Workspace: View {
   @State private var clearingConversation = false
   @State private var deleting = false
   @State private var previewedProposal: PreviewedProposal?
+  @State private var conversationAtBottom = true
   @FocusState private var assistantFocused: Bool
 
   private var sending: Bool { store.isSendingAssistantRequest }
@@ -26,28 +27,112 @@ struct Workspace: View {
     case assistant = "Assistant"
   }
 
+  private enum SplitFocus: Equatable {
+    case none
+    case document
+    case assistant
+  }
+
+  private struct ConversationScrollState: Equatable {
+    let atBottom: Bool
+    let visibleHeight: CGFloat
+  }
+
+  private var splitFocus: SplitFocus {
+    guard page == .split else { return .none }
+    if editor.documentFocused && !assistantFocused { return .document }
+    if assistantFocused && !editor.documentFocused { return .assistant }
+    return .none
+  }
+
   var body: some View {
     NavigationStack {
       GeometryReader { area in
         let width = area.size.width
         let height = area.size.height
-        let splitHeight = (height * 0.6).rounded(.down)
-        // Keep one instance of each input mounted across page changes.
+        let defaultSplit = (height * 0.6).rounded(.down)
+        let peekHeight = min(44, max(0, (height * 0.25).rounded(.down)))
+        let focus = splitFocus
+        let isDocumentPeek = focus == .assistant
+        let isAssistantPeek = focus == .document
+        let docHeight: CGFloat =
+          switch focus {
+          case .none: defaultSplit
+          case .document: max(0, height - peekHeight)
+          case .assistant: peekHeight
+          }
+        let assistantHeight = max(0, height - docHeight)
+
+        // Keep one instance of each input mounted across page and focus transitions.
         ZStack(alignment: .topLeading) {
-          document
-            .frame(width: width, height: page == .split ? splitHeight : height)
-            .offset(x: page == .assistant ? -width : 0)
-            .accessibilityHidden(page == .assistant)
-            .allowsHitTesting(page != .assistant)
-          conversation
-            .frame(width: width, height: page == .split ? height - splitHeight : height)
-            .background(.background)
-            .overlay(alignment: .top) { if page == .split { Divider() } }
-            .offset(x: page == .document ? width : 0, y: page == .split ? splitHeight : 0)
-            .accessibilityHidden(page == .document)
-            .allowsHitTesting(page != .document)
+          ZStack(alignment: .topLeading) {
+            documentPane(
+              isActive: focus == .document,
+              isVisible: page != .assistant && !isDocumentPeek
+            )
+              .frame(
+                width: width,
+                height: page == .split ? (isDocumentPeek ? defaultSplit : docHeight) : height,
+                alignment: .topLeading
+              )
+              .opacity(isDocumentPeek ? 0 : 1)
+              .allowsHitTesting(!isDocumentPeek)
+              .accessibilityHidden(page == .assistant || isDocumentPeek)
+
+            if isDocumentPeek {
+              documentPeekStrip(height: peekHeight)
+                .frame(width: width, height: peekHeight, alignment: .leading)
+            }
+          }
+          .frame(
+            width: width,
+            height: page == .split ? docHeight : height,
+            alignment: .topLeading
+          )
+          .clipped()
+          .offset(x: page == .assistant ? -width : 0)
+          .accessibilityHidden(page == .assistant)
+          .allowsHitTesting(page != .assistant)
+
+          ZStack(alignment: .topLeading) {
+            conversationPane(
+              isActive: focus == .assistant,
+              isVisible: page != .document && !isAssistantPeek
+            )
+              .frame(
+                width: width,
+                height: page == .split
+                  ? (isAssistantPeek ? max(height - defaultSplit, 160) : assistantHeight)
+                  : height,
+                alignment: .topLeading
+              )
+              .opacity(isAssistantPeek ? 0 : 1)
+              .allowsHitTesting(!isAssistantPeek)
+              .accessibilityHidden(page == .document || isAssistantPeek)
+
+            if isAssistantPeek {
+              assistantPeekStrip(height: peekHeight)
+                .frame(width: width, height: peekHeight, alignment: .leading)
+            }
+          }
+          .frame(
+            width: width,
+            height: page == .split ? assistantHeight : height,
+            alignment: .topLeading
+          )
+          .background(.background)
+          .overlay(alignment: .top) {
+            if page == .split && !isAssistantPeek && focus != .assistant {
+              Divider()
+            }
+          }
+          .clipped()
+          .offset(x: page == .document ? width : 0, y: page == .split ? docHeight : 0)
+          .accessibilityHidden(page == .document)
+          .allowsHitTesting(page != .document)
         }
         .frame(width: width, height: height, alignment: .topLeading)
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.2), value: focus)
         .clipped()
         .contentShape(Rectangle())
         .gesture(
@@ -163,117 +248,290 @@ struct Workspace: View {
     if next == .document {
       assistantFocused = false
     } else if next == .assistant {
+      guard editor.commitCompositionIfNeeded() else { return }
       editor.documentFocused = false
     }
     withAnimation(reduceMotion ? nil : .easeOut(duration: 0.22)) { page = next }
   }
 
-  private var document: some View {
-    DocumentTextView(
-      text: store.book.text,
-      revision: store.book.head,
-      isEditable: !store.locked,
-      isFocused: $editor.documentFocused,
-      controller: editor,
-      pendingCursor: editor.pendingCursor,
-      onCommit: { base, editHint, resultingText, postCaretUTF8, preCaretUTF8 in
-        editor.commitEditorChange(
-          in: store,
-          base: base,
-          editHint: editHint,
-          resultingText: resultingText,
-          postCaretUTF8: postCaretUTF8,
-          preCaretUTF8: preCaretUTF8)
-      },
-      onSelectionChange: { revision, range in
-        editor.updateSelection(in: store, revision: revision, range: range)
-      },
-      onUndo: { editor.performUndo(in: store) },
-      onRedo: { editor.performRedo(in: store) }
-    )
+  @ViewBuilder
+  private func paneHeader(title: String, isActive: Bool) -> some View {
+    VStack(spacing: 0) {
+      Rectangle()
+        .fill(isActive ? Color.accentColor : Color.clear)
+        .frame(height: isActive ? 2 : 0)
+      HStack(spacing: 6) {
+        if isActive {
+          Circle()
+            .fill(Color.accentColor)
+            .frame(width: 6, height: 6)
+        }
+        Text(title)
+          .font(.caption.weight(.semibold))
+          .foregroundStyle(isActive ? Color.accentColor : Color.secondary)
+        Spacer()
+      }
+      .padding(.horizontal, 16)
+      .padding(.vertical, 6)
+      .background(isActive ? Color.accentColor.opacity(0.06) : Color.clear)
+      Divider()
+        .overlay(isActive ? Color.accentColor.opacity(0.35) : Color.clear)
+    }
+  }
+
+  private func documentPane(isActive: Bool, isVisible: Bool) -> some View {
+    VStack(spacing: 0) {
+      if page == .split {
+        paneHeader(title: "Document", isActive: isActive)
+      }
+      DocumentTextView(
+        text: store.book.text,
+        revision: store.book.head,
+        isEditable: !store.locked,
+        isFocused: $editor.documentFocused,
+        controller: editor,
+        pendingCursor: editor.pendingCursor,
+        appliedHighlight: editor.appliedHighlight,
+        isVisible: isVisible,
+        onCommit: { base, editHint, resultingText, postCaretUTF8, preCaretUTF8 in
+          editor.commitEditorChange(
+            in: store,
+            base: base,
+            editHint: editHint,
+            resultingText: resultingText,
+            postCaretUTF8: postCaretUTF8,
+            preCaretUTF8: preCaretUTF8)
+        },
+        onSelectionChange: { revision, range in
+          editor.updateSelection(in: store, revision: revision, range: range)
+        },
+        onUndo: { editor.performUndo(in: store) },
+        onRedo: { editor.performRedo(in: store) }
+      )
+    }
     .onChange(of: editor.documentFocused) { _, focused in
       if focused { assistantFocused = false }
     }
   }
 
-  private var conversation: some View {
-    VStack(alignment: .leading, spacing: 8) {
-      if page == .split { Text("Assistant").font(.headline) }
-      ScrollViewReader { proxy in
-        ScrollView {
-          LazyVStack(alignment: .leading, spacing: 12) {
-            if store.book.messages.isEmpty {
-              Text("Ask about your draft or recover an earlier passage.").foregroundStyle(
-                .secondary)
+  private func conversationPane(isActive: Bool, isVisible: Bool) -> some View {
+    VStack(spacing: 0) {
+      if page == .split {
+        paneHeader(title: "Assistant", isActive: isActive)
+      }
+      VStack(alignment: .leading, spacing: 8) {
+        ScrollViewReader { proxy in
+          ScrollView {
+            VStack(alignment: .leading, spacing: 12) {
+              if store.book.messages.isEmpty {
+                Text("Ask about your draft or recover an earlier passage.").foregroundStyle(
+                  .secondary)
+              }
+              ForEach(store.book.messages) { message in
+                VStack(alignment: .leading, spacing: 4) {
+                  Text(message.fromWriter ? "You" : "Assistant").font(.caption.bold())
+                  Text(message.text).textSelection(.enabled)
+                  if let proposal = message.proposal {
+                    ProposalCard(
+                      store: store,
+                      messageID: message.id,
+                      proposal: proposal,
+                      isVisible: isVisible,
+                      onPreview: {
+                        guard store.book.messages.contains(where: { $0.id == message.id }) else {
+                          return
+                        }
+                        guard editor.commitCompositionIfNeeded() else { return }
+                        guard store.book.messages.contains(where: { $0.id == message.id }) else {
+                          return
+                        }
+                        previewedProposal = PreviewedProposal(id: message.id, proposal: proposal)
+                      },
+                      onApply: {
+                        editor.applyProposal(proposal, messageID: message.id, in: store)
+                      })
+                  }
+                }.id(message.id)
+              }
+            }.frame(maxWidth: .infinity, alignment: .leading)
+          }
+          .scrollDismissesKeyboard(.interactively)
+          .defaultScrollAnchor(.bottom, for: .initialOffset)
+          .defaultScrollAnchor(.bottom, for: .sizeChanges)
+          .onScrollGeometryChange(for: ConversationScrollState.self) { geometry in
+            let contentBottom = geometry.contentSize.height + geometry.contentInsets.bottom
+            let viewportBottom = geometry.contentOffset.y + geometry.visibleRect.height
+            let atBottom =
+              contentBottom <= geometry.visibleRect.height + 1
+              || viewportBottom >= contentBottom - 24
+            return ConversationScrollState(
+              atBottom: atBottom,
+              visibleHeight: geometry.visibleRect.height.rounded())
+          } action: { oldValue, newValue in
+            if oldValue.atBottom && !newValue.atBottom
+              && newValue.visibleHeight < oldValue.visibleHeight,
+              let id = store.book.messages.last?.id
+            {
+              proxy.scrollTo(id, anchor: .bottom)
             }
-            ForEach(store.book.messages) { message in
-              VStack(alignment: .leading, spacing: 4) {
-                Text(message.fromWriter ? "You" : "Assistant").font(.caption.bold())
-                Text(message.text).textSelection(.enabled)
-                if let proposal = message.proposal {
-                  ProposalCard(
-                    store: store,
-                    messageID: message.id,
-                    proposal: proposal,
-                    onPreview: {
-                      guard store.book.messages.contains(where: { $0.id == message.id }) else {
-                        return
-                      }
-                      guard editor.commitCompositionIfNeeded() else { return }
-                      guard store.book.messages.contains(where: { $0.id == message.id }) else {
-                        return
-                      }
-                      previewedProposal = PreviewedProposal(id: message.id, proposal: proposal)
-                    },
-                    onApply: {
-                      editor.applyProposal(proposal, messageID: message.id, in: store)
-                    })
-                }
-              }.id(message.id)
+            conversationAtBottom = newValue.atBottom
+          }
+          .onChange(of: store.book.messages.last?.id) { _, id in
+            if let id { proxy.scrollTo(id, anchor: .bottom) }
+          }
+          .onChange(of: assistantFocused) { _, focused in
+            if focused {
+              editor.documentFocused = false
+              if let id = store.book.messages.last?.id {
+                proxy.scrollTo(id, anchor: .bottom)
+              }
+            } else if conversationAtBottom, let id = store.book.messages.last?.id {
+              proxy.scrollTo(id, anchor: .bottom)
             }
-          }.frame(maxWidth: .infinity, alignment: .leading)
-        }.onChange(of: store.book.messages.last?.id) { _, id in
-          if let id { proxy.scrollTo(id, anchor: .bottom) }
+          }
+        }
+        if let selectedText = editor.activeSelectedText(in: store) {
+          HStack(spacing: 6) {
+            Image(systemName: "selection.pin.in.out").foregroundStyle(.secondary)
+            Text("Selection in context (\(selectedText.count) chars)")
+              .font(.caption).foregroundStyle(.secondary)
+            Spacer()
+            Button {
+              editor.selectedPassage = nil
+            } label: {
+              Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary)
+            }.accessibilityLabel("Clear selection context")
+          }
+        }
+        if sending {
+          HStack(spacing: 8) {
+            ProgressView().controlSize(.small)
+            Text(store.assistantStatus ?? AssistantClient.Progress.thinking.displayText)
+              .font(.caption)
+              .foregroundStyle(.secondary)
+              .lineLimit(1)
+            Spacer()
+          }
+        }
+        HStack {
+          TextField("Message the assistant", text: $draft, axis: .vertical)
+            .lineLimit(1...3).textFieldStyle(.roundedBorder).focused($assistantFocused)
+          if sending {
+            Button("Cancel", systemImage: "stop.circle.fill") { store.cancelAssistantRequest() }
+              .labelStyle(.iconOnly).font(.title2)
+              .tint(.red)
+              .accessibilityLabel("Cancel assistant request")
+          } else {
+            Button("Send", systemImage: "arrow.up.circle.fill") { startSend() }
+              .labelStyle(.iconOnly).font(.title2)
+              .disabled(draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+          }
         }
       }
-      if let selectedText = editor.activeSelectedText(in: store) {
-        HStack(spacing: 6) {
-          Image(systemName: "selection.pin.in.out").foregroundStyle(.secondary)
-          Text("Selection in context (\(selectedText.count) chars)")
-            .font(.caption).foregroundStyle(.secondary)
-          Spacer()
-          Button {
-            editor.selectedPassage = nil
-          } label: {
-            Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary)
-          }.accessibilityLabel("Clear selection context")
-        }
+      .padding(.horizontal)
+      .padding(.vertical, 8)
+    }
+  }
+
+  private func documentPeekStrip(height: CGFloat) -> some View {
+    Button {
+      assistantFocused = false
+      editor.documentFocused = true
+    } label: {
+      HStack(spacing: 8) {
+        Image(systemName: "doc.text")
+          .font(.caption.weight(.semibold))
+          .foregroundStyle(.secondary)
+        Text("Document")
+          .font(.caption.weight(.semibold))
+          .foregroundStyle(.primary)
+        Text(Self.compactPreview(store.book.text, fallback: "Empty document"))
+          .font(.caption)
+          .foregroundStyle(.secondary)
+          .lineLimit(1)
+        Spacer(minLength: 4)
+        Image(systemName: "chevron.down")
+          .font(.caption2.weight(.semibold))
+          .foregroundStyle(.tertiary)
       }
-      if sending {
-        HStack(spacing: 8) {
+      .padding(.horizontal, 16)
+      .frame(maxWidth: .infinity, minHeight: height, maxHeight: height, alignment: .leading)
+      .background(Color(uiColor: .secondarySystemBackground))
+      .overlay(alignment: .bottom) { Divider() }
+    }
+    .buttonStyle(.plain)
+    .accessibilityLabel("Switch to Document")
+    .accessibilityHint("Focuses the document editor")
+  }
+
+  private func assistantPeekStrip(height: CGFloat) -> some View {
+    let lastMessage = store.book.messages.last
+    let hasReadyProposal = lastMessage?.proposal?.base == store.book.head
+    return Button {
+      guard editor.commitCompositionIfNeeded() else { return }
+      editor.documentFocused = false
+      assistantFocused = true
+    } label: {
+      HStack(spacing: 8) {
+        if sending {
           ProgressView().controlSize(.small)
           Text(store.assistantStatus ?? AssistantClient.Progress.thinking.displayText)
             .font(.caption)
             .foregroundStyle(.secondary)
             .lineLimit(1)
-          Spacer()
-        }
-      }
-      HStack {
-        TextField("Message the assistant", text: $draft, axis: .vertical)
-          .lineLimit(1...3).textFieldStyle(.roundedBorder).focused($assistantFocused)
-        if sending {
-          Button("Cancel", systemImage: "stop.circle.fill") { store.cancelAssistantRequest() }
-            .labelStyle(.iconOnly).font(.title2)
-            .tint(.red)
-            .accessibilityLabel("Cancel assistant request")
         } else {
-          Button("Send", systemImage: "arrow.up.circle.fill") { startSend() }
-            .labelStyle(.iconOnly).font(.title2)
-            .disabled(draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+          Image(systemName: "bubble.left")
+            .font(.caption.weight(.semibold))
+            .foregroundStyle(.secondary)
+          Text("Assistant")
+            .font(.caption.weight(.semibold))
+            .foregroundStyle(.primary)
+          if hasReadyProposal {
+            HistoryBadge(title: "Proposal ready", color: .accentColor)
+          } else if let lastMessage {
+            Text(Self.compactPreview(lastMessage.text, fallback: "Ask or recover…"))
+              .font(.caption)
+              .foregroundStyle(.secondary)
+              .lineLimit(1)
+          } else {
+            Text("Ask or recover…")
+              .font(.caption)
+              .foregroundStyle(.secondary)
+              .lineLimit(1)
+          }
         }
+        Spacer(minLength: 4)
+        Image(systemName: "chevron.up")
+          .font(.caption2.weight(.semibold))
+          .foregroundStyle(.tertiary)
       }
-    }.padding(.horizontal).padding(.vertical, 8)
+      .padding(.horizontal, 16)
+      .frame(maxWidth: .infinity, minHeight: height, maxHeight: height, alignment: .leading)
+      .background(Color(uiColor: .secondarySystemBackground))
+      .overlay(alignment: .top) { Divider() }
+    }
+    .buttonStyle(.plain)
+    .accessibilityLabel("Switch to Assistant")
+    .accessibilityHint("Focuses the assistant input")
+  }
+
+  private static func compactPreview(_ text: String, fallback: String) -> String {
+    var result = ""
+    result.reserveCapacity(80)
+    var sawSpace = false
+    for ch in text.prefix(120) {
+      if ch.isNewline || ch.isWhitespace {
+        if !result.isEmpty { sawSpace = true }
+      } else {
+        if sawSpace {
+          result.append(" ")
+          sawSpace = false
+        }
+        result.append(ch)
+        if result.count >= 80 { break }
+      }
+    }
+    return result.isEmpty ? fallback : result
   }
 
   @MainActor private func startSend() {
@@ -320,9 +578,31 @@ private struct PageSwipe: UIGestureRecognizerRepresentable {
   final class Coordinator: NSObject, UIGestureRecognizerDelegate {
     func gestureRecognizer(
       _ gestureRecognizer: UIGestureRecognizer,
+      shouldReceive touch: UITouch
+    ) -> Bool {
+      var current: UIView? = touch.view
+      while let view = current {
+        if view is UIControl { return false }
+        let name = NSStringFromClass(type(of: view))
+        if name.contains("Selection") || name.contains("Grabber") || name.contains("Loupe") {
+          return false
+        }
+        current = view.superview
+      }
+      return true
+    }
+
+    func gestureRecognizer(
+      _ gestureRecognizer: UIGestureRecognizer,
       shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer
     ) -> Bool {
-      true
+      if otherGestureRecognizer is UILongPressGestureRecognizer {
+        return false
+      }
+      if let textView = otherGestureRecognizer.view as? UITextView {
+        return otherGestureRecognizer === textView.panGestureRecognizer
+      }
+      return true
     }
   }
 }

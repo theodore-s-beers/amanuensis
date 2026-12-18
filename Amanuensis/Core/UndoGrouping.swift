@@ -222,6 +222,29 @@ enum UndoGrouping {
     return clampedUTF16Range(NSRange(location: utf16Location, length: 0), in: text)
   }
 
+  static func utf16Range(forUTF8Range utf8Range: Range<Int>, in text: String) -> NSRange {
+    let utf8 = text.utf8
+    let count = utf8.count
+    let rawLower = max(0, min(utf8Range.lowerBound, count))
+    let rawUpper = max(rawLower, min(utf8Range.upperBound, count))
+
+    var startIndex = utf8.index(utf8.startIndex, offsetBy: rawLower)
+    while startIndex > utf8.startIndex && startIndex < utf8.endIndex
+      && (utf8[startIndex] & 0xC0) == 0x80
+    {
+      startIndex = utf8.index(before: startIndex)
+    }
+
+    var endIndex = utf8.index(utf8.startIndex, offsetBy: rawUpper)
+    while endIndex < utf8.endIndex && (utf8[endIndex] & 0xC0) == 0x80 {
+      endIndex = utf8.index(after: endIndex)
+    }
+
+    let loc = text.utf16.distance(from: text.utf16.startIndex, to: startIndex)
+    let endLoc = text.utf16.distance(from: text.utf16.startIndex, to: endIndex)
+    return clampedUTF16Range(NSRange(location: loc, length: max(0, endLoc - loc)), in: text)
+  }
+
   // MARK: - Grouping Rules
 
   private static func nextChild(

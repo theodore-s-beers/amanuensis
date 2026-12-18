@@ -3,8 +3,15 @@ import UIKit
 
 @MainActor
 final class DocumentEditorController: ObservableObject {
+  struct AppliedHighlight: Equatable {
+    let token: UUID
+    let revision: UUID
+    let ranges: [NSRange]
+  }
+
   @Published var selectedPassage: (revision: UUID, range: NSRange)?
   @Published var pendingCursor: (token: UUID, range: NSRange)?
+  @Published var appliedHighlight: AppliedHighlight?
   @Published var documentFocused = false
 
   fileprivate var commitAction: (() -> Bool)?
@@ -53,6 +60,7 @@ final class DocumentEditorController: ObservableObject {
     else {
       return nil
     }
+    appliedHighlight = nil
     return store.book.head
   }
 
@@ -65,6 +73,7 @@ final class DocumentEditorController: ObservableObject {
   func performUndo(in store: EditorStore) {
     guard commitCompositionIfNeeded() else { return }
     if let cursor = store.undo() {
+      appliedHighlight = nil
       selectedPassage = (store.book.head, cursor)
       pendingCursor = (UUID(), cursor)
     }
@@ -73,6 +82,7 @@ final class DocumentEditorController: ObservableObject {
   func performRedo(in store: EditorStore) {
     guard commitCompositionIfNeeded() else { return }
     if let cursor = store.redo() {
+      appliedHighlight = nil
       selectedPassage = (store.book.head, cursor)
       pendingCursor = (UUID(), cursor)
     }
@@ -94,6 +104,11 @@ final class DocumentEditorController: ObservableObject {
     guard store.commit(proposal.edits, base: proposal.base, origin: .assistant) else {
       return false
     }
+    let highlightRanges = ProposalPreview.appliedUTF8Ranges(for: proposal.edits).map {
+      UndoGrouping.utf16Range(forUTF8Range: $0, in: store.book.text)
+    }
+    appliedHighlight = AppliedHighlight(
+      token: UUID(), revision: store.book.head, ranges: highlightRanges)
     if let lastEdit = proposal.edits.last {
       let cursor = UndoGrouping.utf16CursorRange(
         forUTF8Offset: lastEdit.offset + lastEdit.inserted.utf8.count,
@@ -106,6 +121,7 @@ final class DocumentEditorController: ObservableObject {
 
   func resetCursor(for head: UUID) {
     let zero = NSRange(location: 0, length: 0)
+    appliedHighlight = nil
     selectedPassage = (head, zero)
     pendingCursor = (UUID(), zero)
   }
@@ -118,6 +134,8 @@ struct DocumentTextView: UIViewRepresentable {
   @Binding var isFocused: Bool
   let controller: DocumentEditorController
   let pendingCursor: (token: UUID, range: NSRange)?
+  let appliedHighlight: DocumentEditorController.AppliedHighlight?
+  let isVisible: Bool
   let onCommit: (
     _ base: UUID, _ edit: Edit?, _ resultingText: String, _ postCaretUTF8: Int?, _ preCaretUTF8: Int?
   ) -> UUID?
@@ -185,6 +203,7 @@ struct DocumentTextView: UIViewRepresentable {
           if coordinator.parent.isEditable && !textView.isFirstResponder && textView.window != nil {
             textView.becomeFirstResponder()
           }
+          textView.didAcquireFocusForHighlights()
         } else if textView.isFirstResponder {
           textView.resignFirstResponder()
         }
@@ -206,6 +225,7 @@ struct DocumentTextView: UIViewRepresentable {
       if textView.markedTextRange != nil {
         textView.unmarkText()
       }
+      textView.clearHighlights()
       let previousSelection = textView.selectedRange
       if textDiffers {
         textView.text = text
@@ -232,6 +252,13 @@ struct DocumentTextView: UIViewRepresentable {
       }
     }
 
+    let willScrollForHighlight =
+      appliedHighlight.map {
+        $0.token != coordinator.lastAppliedHighlightToken
+          && $0.revision == revision
+          && !$0.ranges.isEmpty
+      } ?? false
+
     if let pendingCursor, pendingCursor.token != coordinator.lastAppliedCursorToken {
       coordinator.lastAppliedCursorToken = pendingCursor.token
       coordinator.isSyncingFromModel = true
@@ -239,16 +266,321 @@ struct DocumentTextView: UIViewRepresentable {
       let viewText = textView.text ?? ""
       let clamped = UndoGrouping.clampedUTF16Range(pendingCursor.range, in: viewText)
       textView.selectedRange = clamped
-      textView.scrollRangeToVisible(clamped)
+      if !willScrollForHighlight {
+        textView.scrollRangeToVisible(clamped)
+      }
       coordinator.lastKnownSelection = clamped
       coordinator.lastKnownPreEditCaretUTF8 = UndoGrouping.utf8Offset(
         forUTF16Location: clamped.location, in: viewText)
     }
+
+    if let appliedHighlight,
+      appliedHighlight.token != coordinator.lastAppliedHighlightToken
+    {
+      if appliedHighlight.revision != revision || appliedHighlight.ranges.isEmpty {
+        coordinator.lastAppliedHighlightToken = appliedHighlight.token
+      } else if isVisible {
+        let viewText = textView.text ?? ""
+        let clampedRanges = appliedHighlight.ranges.map {
+          UndoGrouping.clampedUTF16Range($0, in: viewText)
+        }
+        coordinator.lastAppliedHighlightToken = appliedHighlight.token
+        let anchor =
+          (isFocused || textView.isFirstResponder)
+          ? (clampedRanges.last ?? clampedRanges[0])
+          : clampedRanges[0]
+        let awaitingFocus =
+          isFocused && isEditable && !textView.isFirstResponder && textView.window != nil
+        textView.showHighlights(
+          clampedRanges,
+          anchor: anchor,
+          awaitingFirstResponder: awaitingFocus,
+          reduceMotion: context.environment.accessibilityReduceMotion)
+      }
+    }
   }
 
   final class AmanuensisTextView: UITextView {
+    private final class HighlightOverlayView: UIView {
+      private let shapeLayer = CAShapeLayer()
+
+      override init(frame: CGRect) {
+        super.init(frame: frame)
+        isUserInteractionEnabled = false
+        backgroundColor = .clear
+        layer.addSublayer(shapeLayer)
+      }
+
+      required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+      }
+
+      func setRects(_ rects: [CGRect], color: UIColor) {
+        let path = CGMutablePath()
+        for rect in rects {
+          let radius: CGFloat = rect.width <= 6 ? 2 : 4
+          path.addRoundedRect(in: rect, cornerWidth: radius, cornerHeight: radius)
+        }
+        shapeLayer.path = path
+        shapeLayer.fillColor = color.cgColor
+      }
+    }
+
+    private struct ActiveHighlight {
+      let generation: Int
+      let ranges: [NSRange]
+      var anchor: NSRange
+      var awaitingFirstResponder: Bool
+      let reduceMotion: Bool
+      var fadeStarted: Bool
+    }
+
     var onUndoCommand: (() -> Void)?
     var onRedoCommand: (() -> Void)?
+    private var highlightOverlay: HighlightOverlayView?
+    private var activeHighlight: ActiveHighlight?
+    private var highlightRenderedRegion: CGRect = .null
+    private var highlightBoundsWidth: CGFloat = 0
+    private var fadeScheduleWorkItem: DispatchWorkItem?
+    private var lastScheduledFadeBounds: CGRect = .null
+    private(set) var activeHighlightRectCount = 0
+    private var highlightGeneration = 0
+
+    var activeHighlightCount: Int { activeHighlightRectCount }
+    var activeHighlightOverlayCount: Int {
+      (highlightOverlay != nil && activeHighlightRectCount > 0) ? 1 : 0
+    }
+    var activeHighlightFrame: CGRect? {
+      activeHighlightRectCount > 0 ? highlightOverlay?.frame : nil
+    }
+
+    func scrollRangeToVisibleImmediately(_ range: NSRange) {
+      layoutIfNeeded()
+      let clamped = UndoGrouping.clampedUTF16Range(range, in: text ?? "")
+      guard let start = position(from: beginningOfDocument, offset: clamped.location) else {
+        return
+      }
+      let targetRect: CGRect
+      if clamped.length > 0,
+        let end = position(from: start, offset: clamped.length),
+        let textRange = textRange(from: start, to: end),
+        let firstRect = selectionRects(for: textRange).first(where: {
+          !$0.rect.isNull && !$0.rect.isInfinite && !$0.rect.isEmpty && $0.rect.height > 0
+        })?.rect
+      {
+        targetRect = firstRect.insetBy(dx: 0, dy: -24)
+      } else {
+        let caret = caretRect(for: start)
+        guard !caret.isNull, !caret.isInfinite, caret.height > 0 else { return }
+        targetRect = caret.insetBy(dx: 0, dy: -24)
+      }
+      scrollRectToVisible(targetRect, animated: false)
+      layoutIfNeeded()
+    }
+
+    override func layoutSubviews() {
+      super.layoutSubviews()
+      refreshHighlightOverlay()
+    }
+
+    func clearHighlights() {
+      highlightGeneration += 1
+      fadeScheduleWorkItem?.cancel()
+      fadeScheduleWorkItem = nil
+      lastScheduledFadeBounds = .null
+      activeHighlight = nil
+      highlightOverlay?.removeFromSuperview()
+      highlightOverlay = nil
+      highlightRenderedRegion = .null
+      activeHighlightRectCount = 0
+    }
+
+    func showHighlights(
+      _ ranges: [NSRange],
+      anchor: NSRange,
+      awaitingFirstResponder: Bool,
+      reduceMotion: Bool
+    ) {
+      clearHighlights()
+      guard !ranges.isEmpty else { return }
+      let generation = highlightGeneration
+      activeHighlight = ActiveHighlight(
+        generation: generation,
+        ranges: ranges,
+        anchor: anchor,
+        awaitingFirstResponder: awaitingFirstResponder,
+        reduceMotion: reduceMotion,
+        fadeStarted: false)
+      if !awaitingFirstResponder {
+        scrollRangeToVisibleImmediately(anchor)
+      }
+      refreshHighlightOverlay(force: true)
+      DispatchQueue.main.asyncAfter(deadline: .now() + 4.0) { [weak self] in
+        guard let self, let active = self.activeHighlight, active.generation == generation else {
+          return
+        }
+        if !active.fadeStarted {
+          self.clearHighlights()
+        }
+      }
+    }
+
+    func didAcquireFocusForHighlights() {
+      guard var active = activeHighlight else { return }
+      active.awaitingFirstResponder = false
+      active.anchor = selectedRange
+      activeHighlight = active
+      scrollRangeToVisibleImmediately(selectedRange)
+      refreshHighlightOverlay(force: true)
+    }
+
+    func refreshHighlightOverlay(force: Bool = false) {
+      guard let active = activeHighlight, bounds.width > 0, bounds.height > 0 else { return }
+      let widthChanged = abs(bounds.width - highlightBoundsWidth) > 0.5
+      let viewportEscaped =
+        highlightRenderedRegion.isNull || !highlightRenderedRegion.contains(bounds)
+      guard force || widthChanged || viewportEscaped || !active.fadeStarted else { return }
+
+      let currentText = text ?? ""
+      let visibleRegion = bounds.insetBy(dx: 0, dy: -max(bounds.height, 400))
+      let color = tintColor.withAlphaComponent(0.24)
+      var rects: [CGRect] = []
+
+      for range in active.ranges {
+        let clamped = UndoGrouping.clampedUTF16Range(range, in: currentText)
+        guard let start = position(from: beginningOfDocument, offset: clamped.location) else {
+          continue
+        }
+        if clamped.length > 0,
+          let end = position(from: start, offset: clamped.length),
+          let textRange = textRange(from: start, to: end)
+        {
+          for item in selectionRects(for: textRange) {
+            let rect = item.rect
+            guard !rect.isNull, !rect.isInfinite, !rect.isEmpty,
+              rect.width > 0, rect.height > 0
+            else {
+              continue
+            }
+            let padded = rect.insetBy(dx: -2, dy: -1)
+            if padded.intersects(visibleRegion) {
+              rects.append(padded)
+            }
+          }
+        } else {
+          let caret = caretRect(for: start)
+          if !caret.isNull, !caret.isInfinite, caret.height > 0 {
+            let indicator = CGRect(
+              x: caret.midX - 2, y: caret.minY, width: 4, height: caret.height)
+            if indicator.intersects(visibleRegion) {
+              rects.append(indicator)
+            }
+          }
+        }
+      }
+
+      highlightBoundsWidth = bounds.width
+      highlightRenderedRegion = visibleRegion
+
+      if rects.isEmpty {
+        fadeScheduleWorkItem?.cancel()
+        fadeScheduleWorkItem = nil
+        lastScheduledFadeBounds = .null
+        highlightOverlay?.setRects([], color: color)
+        highlightOverlay?.isHidden = true
+        activeHighlightRectCount = 0
+        return
+      }
+
+      let unionRect = rects.reduce(CGRect.null) { $0.union($1) }
+      guard !unionRect.isNull, !unionRect.isEmpty else { return }
+      let localRects = rects.map {
+        $0.offsetBy(dx: -unionRect.origin.x, dy: -unionRect.origin.y)
+      }
+
+      let overlay: HighlightOverlayView
+      if let existing = highlightOverlay {
+        overlay = existing
+        overlay.frame = unionRect
+        overlay.isHidden = false
+      } else {
+        overlay = HighlightOverlayView(frame: unionRect)
+        addSubview(overlay)
+        highlightOverlay = overlay
+      }
+      overlay.setRects(localRects, color: color)
+      activeHighlightRectCount = rects.count
+
+      if !active.fadeStarted {
+        if !active.awaitingFirstResponder, isRangeVisible(active.anchor) {
+          scheduleFadeWhenViewportSettles(for: active)
+        } else {
+          fadeScheduleWorkItem?.cancel()
+          fadeScheduleWorkItem = nil
+          lastScheduledFadeBounds = .null
+        }
+      }
+    }
+
+    private func scheduleFadeWhenViewportSettles(for active: ActiveHighlight) {
+      let currentBounds = bounds
+      if fadeScheduleWorkItem != nil, lastScheduledFadeBounds == currentBounds {
+        return
+      }
+      fadeScheduleWorkItem?.cancel()
+      lastScheduledFadeBounds = currentBounds
+      let generation = active.generation
+      let work = DispatchWorkItem { [weak self] in
+        guard let self else { return }
+        self.fadeScheduleWorkItem = nil
+        guard
+          var current = self.activeHighlight,
+          current.generation == generation,
+          !current.fadeStarted,
+          !current.awaitingFirstResponder,
+          self.bounds == currentBounds,
+          self.isRangeVisible(current.anchor)
+        else {
+          return
+        }
+        current.fadeStarted = true
+        self.activeHighlight = current
+        let delay: TimeInterval = current.reduceMotion ? 0.65 : 0.25
+        let duration: TimeInterval = current.reduceMotion ? 0.15 : 1.0
+        UIView.animate(
+          withDuration: duration,
+          delay: delay,
+          options: [.allowUserInteraction, .curveEaseOut]
+        ) { [weak self] in
+          self?.highlightOverlay?.alpha = 0
+        } completion: { [weak self] _ in
+          guard let self, self.highlightGeneration == generation else { return }
+          self.clearHighlights()
+        }
+      }
+      fadeScheduleWorkItem = work
+      DispatchQueue.main.asyncAfter(deadline: .now() + 0.15, execute: work)
+    }
+
+    private func isRangeVisible(_ range: NSRange) -> Bool {
+      let clamped = UndoGrouping.clampedUTF16Range(range, in: text ?? "")
+      guard let start = position(from: beginningOfDocument, offset: clamped.location) else {
+        return false
+      }
+      if clamped.length > 0,
+        let end = position(from: start, offset: clamped.length),
+        let textRange = textRange(from: start, to: end)
+      {
+        for item in selectionRects(for: textRange) {
+          let rect = item.rect
+          if !rect.isNull, !rect.isInfinite, !rect.isEmpty, rect.intersects(bounds) {
+            return true
+          }
+        }
+      }
+      let caret = caretRect(for: start)
+      return !caret.isNull && !caret.isInfinite && caret.height > 0 && caret.intersects(bounds)
+    }
 
     override var keyCommands: [UIKeyCommand]? {
       let undo = UIKeyCommand(
@@ -281,6 +613,7 @@ struct DocumentTextView: UIViewRepresentable {
     var lastSyncedRevision = UUID()
     var lastSeenBoundFocus = false
     var lastAppliedCursorToken: UUID?
+    var lastAppliedHighlightToken: UUID?
     private var lastFlushSucceeded: Bool?
 
     init(parent: DocumentTextView) {
@@ -308,6 +641,7 @@ struct DocumentTextView: UIViewRepresentable {
 
     func textViewDidChange(_ textView: UITextView) {
       guard !isSyncingFromModel else { return }
+      (textView as? AmanuensisTextView)?.clearHighlights()
       // Wait for IME or dictation composition to commit before recording a revision.
       guard textView.markedTextRange == nil else { return }
       flushCommittedText(from: textView)
@@ -332,9 +666,14 @@ struct DocumentTextView: UIViewRepresentable {
     }
 
     func textViewDidBeginEditing(_ textView: UITextView) {
+      (textView as? AmanuensisTextView)?.didAcquireFocusForHighlights()
       if !parent.isFocused {
         DispatchQueue.main.async { self.parent.isFocused = true }
       }
+    }
+
+    func scrollViewDidScroll(_ scrollView: UIScrollView) {
+      (scrollView as? AmanuensisTextView)?.refreshHighlightOverlay()
     }
 
     @discardableResult

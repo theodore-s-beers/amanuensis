@@ -247,6 +247,183 @@ final class EditorIntegrationTests: XCTestCase {
     fixture.settle()
     fixture.assertConsistent(text: "aaaa", selection: NSRange(location: 1, length: 0))
   }
+
+  // MARK: - 6. Split-view focus expansion and applied proposal highlight overlays
+
+  func testSplitViewFocusExpansionAndAppliedProposalHighlights() throws {
+    let hostView = try XCTUnwrap(fixture.hostController.view)
+
+    // Unfocused split view gives Document ~60% of the height and leaves the Assistant pane open.
+    fixture.controller.documentFocused = false
+    fixture.settle(ticks: 10)
+    let unfocusedFrame = fixture.textView.convert(fixture.textView.bounds, to: hostView)
+    let unfocusedBottomGap = hostView.keyboardLayoutGuide.layoutFrame.minY - unfocusedFrame.maxY
+    XCTAssertGreaterThan(
+      unfocusedBottomGap,
+      150,
+      "Expected unfocused split view to leave room for the Assistant pane, got \(unfocusedBottomGap)pt")
+
+    // Focusing Document expands it to fill available space above the keyboard,
+    // leaving only the 44pt Assistant peek strip (works with both software and hardware keyboards).
+    fixture.focusEditor()
+    fixture.settle(ticks: 15)
+    let focusedFrame = fixture.textView.convert(fixture.textView.bounds, to: hostView)
+    let focusedBottomGap = hostView.keyboardLayoutGuide.layoutFrame.minY - focusedFrame.maxY
+    XCTAssertEqual(
+      focusedBottomGap,
+      44,
+      accuracy: 4.0,
+      "Expected focused Document to leave only the 44pt Assistant peek strip, got \(focusedBottomGap)pt")
+
+    // Dismissing focus returns cleanly to the 60/40 split height.
+    fixture.controller.documentFocused = false
+    fixture.settle(ticks: 15)
+    XCTAssertEqual(fixture.textView.bounds.height, unfocusedFrame.height, accuracy: 2.0)
+
+    // Populating a multi-message conversation, focusing the assistant input, and dismissing it
+    // must keep the conversation anchored at the bottom so the latest reply stays visible.
+    for index in 1...12 {
+      XCTAssertTrue(
+        fixture.store.appendMessage(
+          Message(
+            fromWriter: index.isMultiple(of: 2),
+            text: "Message \(index): " + String(repeating: "context words ", count: 12))))
+    }
+    fixture.settle(ticks: 15)
+
+    let assistantInput = try XCTUnwrap(
+      fixture.findAssistantInputView(), "Could not locate assistant input view")
+    let chatScroll = try XCTUnwrap(
+      fixture.findConversationScrollView(), "Could not locate conversation scroll view")
+
+    assistantInput.becomeFirstResponder()
+    fixture.settle(ticks: 15)
+    assistantInput.resignFirstResponder()
+    fixture.settle(ticks: 20)
+
+    let maxOffsetY = max(
+      -chatScroll.adjustedContentInset.top,
+      chatScroll.contentSize.height + chatScroll.adjustedContentInset.bottom
+        - chatScroll.bounds.height)
+    let distanceFromBottom = maxOffsetY - chatScroll.contentOffset.y
+    XCTAssertLessThanOrEqual(
+      distanceFromBottom,
+      24.0,
+      "Expected conversation to remain anchored near bottom after dismissing assistant focus, gap=\(distanceFromBottom)pt")
+
+    // Applying a multi-edit assistant proposal creates a single transient highlight overlay
+    // covering all visible changed ranges without mutating plain-text storage,
+    // and manual typing clears it immediately.
+    fixture.commitText("alpha beta gamma")
+    let proposal = Proposal(
+      base: fixture.store.book.head,
+      edits: [
+        Edit(offset: 11, removed: "gamma", inserted: "GAMMA"),
+        Edit(offset: 0, removed: "alpha", inserted: "ALPHA"),
+      ])
+    XCTAssertTrue(fixture.controller.applyProposal(proposal, in: fixture.store))
+    fixture.settle(ticks: 3)
+
+    let textView = try XCTUnwrap(fixture.textView as? DocumentTextView.AmanuensisTextView)
+    XCTAssertEqual(fixture.store.book.text, "ALPHA beta GAMMA")
+    XCTAssertEqual(textView.activeHighlightOverlayCount, 1)
+    XCTAssertGreaterThanOrEqual(textView.activeHighlightCount, 2)
+
+    fixture.focusEditor()
+    fixture.type("!")
+    XCTAssertEqual(textView.activeHighlightOverlayCount, 0)
+    XCTAssertEqual(textView.activeHighlightCount, 0)
+
+    // Applying offscreen edits in both directions on a 100-line document scrolls synchronously
+    // and places the highlight overlay inside the destination viewport.
+    fixture.controller.documentFocused = false
+    let longDoc = (1...100).map { "Line \($0): sample paragraph content here." }.joined(
+      separator: "\n")
+    fixture.commitText(longDoc)
+    textView.setContentOffset(.zero, animated: false)
+    fixture.settle(ticks: 3)
+
+    let tailTarget = "Line 100: sample paragraph content here."
+    let tailRange = try XCTUnwrap(longDoc.range(of: tailTarget))
+    let tailOffset = longDoc.utf8.distance(from: longDoc.startIndex, to: tailRange.lowerBound)
+    let tailProposal = Proposal(
+      base: fixture.store.book.head,
+      edits: [Edit(offset: tailOffset, removed: tailTarget, inserted: "Line 100: UPDATED TAIL")])
+    XCTAssertTrue(fixture.controller.applyProposal(tailProposal, in: fixture.store))
+    fixture.settle(ticks: 3)
+    XCTAssertEqual(textView.activeHighlightOverlayCount, 1)
+    XCTAssertGreaterThanOrEqual(textView.activeHighlightCount, 1)
+    let tailHighlightFrame = try XCTUnwrap(textView.activeHighlightFrame)
+    XCTAssertTrue(
+      textView.bounds.intersects(tailHighlightFrame),
+      "Expected bottom-of-document highlight \(tailHighlightFrame) to intersect visible bounds \(textView.bounds)")
+
+    let headTarget = "Line 1: sample paragraph content here."
+    let headProposal = Proposal(
+      base: fixture.store.book.head,
+      edits: [Edit(offset: 0, removed: headTarget, inserted: "Line 1: UPDATED HEAD")])
+    XCTAssertTrue(fixture.controller.applyProposal(headProposal, in: fixture.store))
+    fixture.settle(ticks: 3)
+    XCTAssertEqual(textView.activeHighlightOverlayCount, 1)
+    XCTAssertGreaterThanOrEqual(textView.activeHighlightCount, 1)
+    let headHighlightFrame = try XCTUnwrap(textView.activeHighlightFrame)
+    XCTAssertTrue(
+      textView.bounds.intersects(headHighlightFrame),
+      "Expected top-of-document highlight \(headHighlightFrame) to intersect visible bounds \(textView.bounds)")
+
+    // Deferred highlight when applying a multi-edit spanning lines 1 and 100 while Assistant is
+    // focused, then returning focus to Document: highlight must land inside the focused viewport.
+    fixture.commitText(longDoc)
+    assistantInput.becomeFirstResponder()
+    fixture.settle(ticks: 10)
+
+    let spanProposal = Proposal(
+      base: fixture.store.book.head,
+      edits: [
+        Edit(offset: 0, removed: headTarget, inserted: "Line 1: DEFERRED HEAD"),
+        Edit(
+          offset: tailOffset + ("Line 1: DEFERRED HEAD".utf8.count - headTarget.utf8.count),
+          removed: tailTarget,
+          inserted: "Line 100: DEFERRED TAIL"),
+      ])
+    XCTAssertTrue(fixture.controller.applyProposal(spanProposal, in: fixture.store))
+    fixture.settle(ticks: 5)
+    XCTAssertEqual(textView.activeHighlightOverlayCount, 0)
+
+    // Switch back to Document focus (equivalent to tapping the Document peek strip).
+    assistantInput.resignFirstResponder()
+    fixture.controller.documentFocused = true
+
+    // Wait until focus, peek-strip geometry, and visible highlight have all settled
+    // with unchanged viewport bounds for at least 120 ms.
+    var stableBounds: CGRect?
+    var stableSince: Date?
+    let reachedSettledHighlight = fixture.waitUntil(timeout: 3.0) {
+      let docFrame = textView.convert(textView.bounds, to: hostView)
+      let bottomGap = hostView.keyboardLayoutGuide.layoutFrame.minY - docFrame.maxY
+      let conditionsMet: Bool =
+        textView.isFirstResponder
+        && abs(bottomGap - 44.0) <= 4.0
+        && textView.activeHighlightOverlayCount == 1
+        && textView.activeHighlightCount >= 1
+        && (textView.activeHighlightFrame.map { textView.bounds.intersects($0) } ?? false)
+      guard conditionsMet else {
+        stableBounds = nil
+        stableSince = nil
+        return false
+      }
+      let now = Date()
+      if stableBounds != textView.bounds {
+        stableBounds = textView.bounds
+        stableSince = now
+        return false
+      }
+      return stableSince.map { now.timeIntervalSince($0) >= 0.12 } ?? false
+    }
+    XCTAssertTrue(
+      reachedSettledHighlight,
+      "Expected deferred highlight to settle inside focused viewport; frame=\(String(describing: textView.activeHighlightFrame)) bounds=\(textView.bounds)")
+  }
 }
 
 // MARK: - Reusable Test Fixture
@@ -316,6 +493,17 @@ private final class EditorFixture {
       window.layoutIfNeeded()
       RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.015))
     }
+  }
+
+  func waitUntil(timeout: TimeInterval, condition: () -> Bool) -> Bool {
+    let deadline = Date().addingTimeInterval(timeout)
+    while Date() < deadline {
+      window.layoutIfNeeded()
+      if condition() { return true }
+      RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.015))
+    }
+    window.layoutIfNeeded()
+    return condition()
   }
 
   func focusEditor() {
@@ -421,6 +609,36 @@ private final class EditorFixture {
     XCTAssertNil(
       textView.markedTextRange,
       "Expected no active markedTextRange", file: file, line: line)
+  }
+
+  func findAssistantInputView() -> UIView? {
+    Self.findView(in: hostController.view) { view in
+      if view is UITextField { return true }
+      if let textView = view as? UITextView, textView !== self.textView, textView.isEditable {
+        return true
+      }
+      return false
+    }
+  }
+
+  func findConversationScrollView() -> UIScrollView? {
+    Self.findView(in: hostController.view) { view in
+      if let scrollView = view as? UIScrollView, !(scrollView is UITextView) {
+        return scrollView.contentSize.height > scrollView.bounds.height
+      }
+      return false
+    } as? UIScrollView
+  }
+
+  private static func findView(in root: UIView?, matching predicate: (UIView) -> Bool) -> UIView? {
+    guard let root else { return nil }
+    if predicate(root) { return root }
+    for subview in root.subviews {
+      if let found = findView(in: subview, matching: predicate) {
+        return found
+      }
+    }
+    return nil
   }
 
   private static func findDocumentTextView(in root: UIView?) -> UITextView? {

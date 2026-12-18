@@ -9,6 +9,7 @@ struct ProposalCard: View {
   @ObservedObject var store: EditorStore
   let messageID: UUID
   let proposal: Proposal
+  let isVisible: Bool
   let onPreview: () -> Void
   let onApply: () -> Void
 
@@ -26,8 +27,9 @@ struct ProposalCard: View {
     let revisionCount: Int
   }
 
-  private var activeKey: StatusKey {
-    StatusKey(head: store.book.head, revisionCount: store.book.revisions.count)
+  private var activeKey: StatusKey? {
+    guard isVisible else { return nil }
+    return StatusKey(head: store.book.head, revisionCount: store.book.revisions.count)
   }
 
   private var messageStillExists: Bool {
@@ -40,7 +42,7 @@ struct ProposalCard: View {
 
   private var resolvedStatus: ProposalPreview.Status? {
     if isReadyNow { return .ready }
-    if let loadedStatus, loadedStatus.key == activeKey {
+    if let key = activeKey, let loadedStatus, loadedStatus.key == key {
       return loadedStatus.status
     }
     return nil
@@ -131,11 +133,14 @@ struct ProposalCard: View {
       guard !Task.isCancelled else { return }
       cardSummary = summary
     }
-    // Refresh only the lightweight application status when history changes and base != head.
+    // Refresh only the lightweight application status when visible and history changes.
     .task(id: activeKey) {
-      let key = activeKey
+      guard let key = activeKey else { return }
       guard proposal.base != key.head else {
         loadedStatus = (key, .ready)
+        return
+      }
+      if let loadedStatus, loadedStatus.key == key {
         return
       }
       let book = store.book

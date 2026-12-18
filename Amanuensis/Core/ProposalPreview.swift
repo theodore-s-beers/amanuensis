@@ -91,6 +91,74 @@ enum ProposalPreview {
       snippet: content.snippet)
   }
 
+  /// Computes the final UTF-8 byte ranges affected by sequentially applying `edits`.
+  /// Non-empty insertions/replacements map to their inserted byte ranges; pure deletions
+  /// map to a zero-length range at the deletion point unless overlapped by a later edit.
+  static func appliedUTF8Ranges(for edits: [Edit]) -> [Range<Int>] {
+    var tracked: [Range<Int>] = []
+    tracked.reserveCapacity(edits.count)
+
+    for edit in edits {
+      let start = max(0, edit.offset)
+      let removedLen = edit.removed.utf8.count
+      let insertedLen = edit.inserted.utf8.count
+      let end = start + removedLen
+      let delta = insertedLen - removedLen
+
+      var updated: [Range<Int>] = []
+      updated.reserveCapacity(tracked.count + 1)
+      for range in tracked {
+        if range.upperBound <= start {
+          if range.isEmpty && range.lowerBound == start {
+            // Covered by the new edit at the same offset.
+            continue
+          }
+          updated.append(range)
+        } else if range.lowerBound >= end {
+          let newLower = max(0, range.lowerBound + delta)
+          let newUpper = max(newLower, range.upperBound + delta)
+          updated.append(newLower..<newUpper)
+        } else {
+          // Overlaps the replaced span; preserve portions outside the edit.
+          let newLower = range.lowerBound < start ? range.lowerBound : start
+          let newUpper =
+            range.upperBound > end
+            ? max(start + insertedLen, range.upperBound + delta)
+            : start + insertedLen
+          updated.append(newLower..<max(newLower, newUpper))
+        }
+      }
+      updated.append(start..<(start + insertedLen))
+      tracked = updated
+    }
+
+    guard !tracked.isEmpty else { return [] }
+    tracked.sort {
+      if $0.lowerBound != $1.lowerBound { return $0.lowerBound < $1.lowerBound }
+      return $0.upperBound < $1.upperBound
+    }
+
+    var merged: [Range<Int>] = []
+    for range in tracked {
+      if let last = merged.last {
+        if !last.isEmpty && !range.isEmpty && range.lowerBound <= last.upperBound {
+          merged[merged.count - 1] = last.lowerBound..<max(last.upperBound, range.upperBound)
+        } else if !last.isEmpty && range.isEmpty && range.lowerBound <= last.upperBound {
+          continue
+        } else if last.isEmpty && !range.isEmpty && range.lowerBound == last.lowerBound {
+          merged[merged.count - 1] = range
+        } else if last.isEmpty && range.isEmpty && range.lowerBound == last.lowerBound {
+          continue
+        } else {
+          merged.append(range)
+        }
+      } else {
+        merged.append(range)
+      }
+    }
+    return merged
+  }
+
   private static func editsMatchByteForByte(_ lhs: [Edit], _ rhs: [Edit]) -> Bool {
     guard lhs.count == rhs.count else { return false }
     for (a, b) in zip(lhs, rhs) {

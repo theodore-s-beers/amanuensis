@@ -368,4 +368,44 @@ struct ProposalPreviewTests {
     #expect(book.head.uuidString == rootID)
     #expect(!migratedDB.needsPurge)
   }
+
+  @Test func testAppliedHighlightRangesTrackSequentialEditsDeletionsAndUnicode() throws {
+    // Multi-edit in reverse document order: second edit shifts the earlier tracked range.
+    let base = "alpha beta gamma"
+    let edits = [
+      Edit(offset: 11, removed: "gamma", inserted: "G"),
+      Edit(offset: 0, removed: "alpha", inserted: "ALPHA_1"),
+    ]
+    var bytes = Array(base.utf8)
+    for edit in edits {
+      try edit.apply(to: &bytes)
+    }
+    let finalText = String(decoding: bytes, as: UTF8.self)
+    #expect(finalText == "ALPHA_1 beta G")
+
+    let utf8Ranges = ProposalPreview.appliedUTF8Ranges(for: edits)
+    #expect(utf8Ranges == [0..<7, 13..<14])
+    let utf16Ranges = utf8Ranges.map { UndoGrouping.utf16Range(forUTF8Range: $0, in: finalText) }
+    #expect(utf16Ranges == [NSRange(location: 0, length: 7), NSRange(location: 13, length: 1)])
+
+    // Pure deletion produces a zero-length indicator at the deletion point.
+    let deletionRanges = ProposalPreview.appliedUTF8Ranges(for: [
+      Edit(offset: 5, removed: " world", inserted: "")
+    ])
+    #expect(deletionRanges == [5..<5])
+    #expect(
+      UndoGrouping.utf16Range(forUTF8Range: deletionRanges[0], in: "hello")
+        == NSRange(location: 5, length: 0))
+
+    // Unicode / emoji UTF-8 ranges map cleanly to valid UTF-16 grapheme boundaries.
+    let emojiText = "A🇺🇸B café"
+    let flagStart = "A".utf8.count
+    let flagEnd = "A🇺🇸".utf8.count
+    let flagRange = UndoGrouping.utf16Range(forUTF8Range: flagStart..<flagEnd, in: emojiText)
+    #expect(flagRange == NSRange(location: 1, length: 4))
+    // Mid-flag UTF-8 range snaps to cover the full regional-indicator grapheme cluster.
+    let midFlagRange = UndoGrouping.utf16Range(
+      forUTF8Range: (flagStart + 2)..<(flagStart + 6), in: emojiText)
+    #expect(midFlagRange == NSRange(location: 1, length: 4))
+  }
 }
