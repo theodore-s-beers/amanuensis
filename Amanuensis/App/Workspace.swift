@@ -3,16 +3,17 @@ import SwiftUI
 struct Workspace: View {
   @ObservedObject var store: EditorStore
   @AppStorage("provider") private var provider = Provider.openAI.rawValue
-  @State private var selection: TextSelection?
   @State private var draft = ""
   @State private var page: Page = .split
   @State private var selectedPassage: (revision: UUID, range: NSRange)?
+  @State private var pendingCursor: (token: UUID, range: NSRange)?
+  @StateObject private var editorController = DocumentEditorController()
+  @State private var documentFocused = false
   @State private var settings = false
   @State private var history = false
   @State private var deleting = false
   @State private var sending = false
-  @FocusState private var focused: Field?
-  private enum Field { case document, assistant }
+  @FocusState private var assistantFocused: Bool
 
   private enum Page: String, CaseIterable {
     case document = "Document"
@@ -59,11 +60,11 @@ struct Workspace: View {
       .toolbar {
         ToolbarItemGroup(placement: .topBarLeading) {
           Button("Undo", systemImage: "arrow.uturn.backward") {
-            if let parent = store.book.current.parent { checkout(parent) }
-          }.disabled(store.book.current.parent == nil)
+            performUndo()
+          }.disabled(!store.canUndo)
           Button("Redo", systemImage: "arrow.uturn.forward") {
-            if let child = store.book.children.last { checkout(child.id) }
-          }.disabled(store.book.children.isEmpty)
+            performRedo()
+          }.disabled(!store.canRedo)
         }
         ToolbarItem(placement: .topBarTrailing) {
           Menu {
@@ -71,7 +72,10 @@ struct Workspace: View {
               ForEach(Page.allCases, id: \.self) { Text($0.rawValue).tag($0) }
             }
             Divider()
-            Button("Revision history", systemImage: "clock") { history = true }
+            Button("Revision history", systemImage: "clock") {
+              guard editorController.commitCompositionIfNeeded() else { return }
+              history = true
+            }
             Button("Assistant settings", systemImage: "key") { settings = true }
             Button("Delete document and history", role: .destructive) { deleting = true }
               .disabled(sending)
@@ -81,7 +85,10 @@ struct Workspace: View {
         }
         ToolbarItemGroup(placement: .keyboard) {
           Spacer()
-          Button("Done") { focused = nil }
+          Button("Done") {
+            documentFocused = false
+            assistantFocused = false
+          }
         }
       }
       .disabled(store.locked)
@@ -97,8 +104,9 @@ struct Workspace: View {
           let previousHead = store.book.head
           store.reset()
           if store.book.head != previousHead {
-            selection = nil
-            selectedPassage = nil
+            let zero = NSRange(location: 0, length: 0)
+            selectedPassage = (store.book.head, zero)
+            pendingCursor = (UUID(), zero)
             draft = ""
           }
         }
@@ -117,29 +125,49 @@ struct Workspace: View {
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
   private func show(_ next: Page) {
-    if (next == .document && focused == .assistant) || (next == .assistant && focused == .document)
-    {
-      focused = nil
+    if next == .document {
+      assistantFocused = false
+    } else if next == .assistant {
+      documentFocused = false
     }
     withAnimation(reduceMotion ? nil : .easeOut(duration: 0.22)) { page = next }
   }
 
   private var document: some View {
-    TextEditor(
-      text: Binding(
-        get: { store.book.text },
-        set: { new in
+    DocumentTextView(
+      text: store.book.text,
+      revision: store.book.head,
+      isEditable: !store.locked,
+      isFocused: $documentFocused,
+      controller: editorController,
+      pendingCursor: pendingCursor,
+      onCommit: { base, editHint, resultingText, postCaretUTF8, preCaretUTF8 in
+        guard base == store.book.head else { return nil }
+        let edit =
+          editHint
+          ?? Edit.between(store.book.text, resultingText, preferredEndUTF8: postCaretUTF8)
+        guard
           store.commit(
-            [.between(store.book.text, new)], base: store.book.head, origin: .writer)
-        }), selection: $selection
+            [edit],
+            base: base,
+            origin: .writer,
+            preEditCursorUTF8: preCaretUTF8,
+            postEditCursorUTF8: postCaretUTF8)
+        else {
+          return nil
+        }
+        return store.book.head
+      },
+      onSelectionChange: { revision, range in
+        if revision == store.book.head {
+          selectedPassage = (revision, range)
+        }
+      },
+      onUndo: { performUndo() },
+      onRedo: { performRedo() }
     )
-    .font(.body).padding(.horizontal, 12)
-    .accessibilityLabel("Document").focused($focused, equals: .document)
-    .onChange(of: selection) { _, new in
-      // The editor can release its selection when the chat composer takes focus.
-      if let new, case .selection(let range) = new.indices {
-        selectedPassage = (store.book.head, NSRange(range, in: store.book.text))
-      }
+    .onChange(of: documentFocused) { _, focused in
+      if focused { assistantFocused = false }
     }
   }
 
@@ -173,8 +201,16 @@ struct Workspace: View {
                       ? (proposal.edits.count == 1 ? "Apply edit" : "Apply edits")
                       : "Earlier proposal"
                   ) {
-                    selection = nil
-                    store.commit(proposal.edits, base: proposal.base, origin: .assistant)
+                    guard editorController.commitCompositionIfNeeded() else { return }
+                    if store.commit(proposal.edits, base: proposal.base, origin: .assistant),
+                      let lastEdit = proposal.edits.last
+                    {
+                      let cursor = UndoGrouping.utf16CursorRange(
+                        forUTF8Offset: lastEdit.offset + lastEdit.inserted.utf8.count,
+                        in: store.book.text)
+                      selectedPassage = (store.book.head, cursor)
+                      pendingCursor = (UUID(), cursor)
+                    }
                   }.disabled(proposal.base != store.book.head)
                 }
               }.id(message.id)
@@ -184,9 +220,22 @@ struct Workspace: View {
           if let id { proxy.scrollTo(id, anchor: .bottom) }
         }
       }
+      if let selectedText = activeSelectedText {
+        HStack(spacing: 6) {
+          Image(systemName: "selection.pin.in.out").foregroundStyle(.secondary)
+          Text("Selection in context (\(selectedText.count) chars)")
+            .font(.caption).foregroundStyle(.secondary)
+          Spacer()
+          Button {
+            selectedPassage = nil
+          } label: {
+            Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary)
+          }.accessibilityLabel("Clear selection context")
+        }
+      }
       HStack {
         TextField("Message the assistant", text: $draft, axis: .vertical)
-          .lineLimit(1...3).textFieldStyle(.roundedBorder).focused($focused, equals: .assistant)
+          .lineLimit(1...3).textFieldStyle(.roundedBorder).focused($assistantFocused)
         if sending {
           ProgressView()
         } else {
@@ -198,14 +247,37 @@ struct Workspace: View {
     }.padding(.horizontal).padding(.vertical, 8)
   }
 
-  private func checkout(_ id: UUID) {
-    selection = nil
-    selectedPassage = nil
-    store.checkout(id)
+  private var activeSelectedText: String? {
+    guard
+      let passage = selectedPassage,
+      passage.revision == store.book.head,
+      passage.range.length > 0,
+      let range = Range(passage.range, in: store.book.text)
+    else {
+      return nil
+    }
+    return String(store.book.text[range])
+  }
+
+  private func performUndo() {
+    guard editorController.commitCompositionIfNeeded() else { return }
+    if let cursor = store.undo() {
+      selectedPassage = (store.book.head, cursor)
+      pendingCursor = (UUID(), cursor)
+    }
+  }
+
+  private func performRedo() {
+    guard editorController.commitCompositionIfNeeded() else { return }
+    if let cursor = store.redo() {
+      selectedPassage = (store.book.head, cursor)
+      pendingCursor = (UUID(), cursor)
+    }
   }
 
   @MainActor private func send() async {
     guard !sending else { return }
+    guard editorController.commitCompositionIfNeeded() else { return }
     let provider = Provider(rawValue: self.provider) ?? .openAI
     do {
       let key = try Credentials.read(provider)

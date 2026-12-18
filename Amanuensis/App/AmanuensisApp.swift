@@ -15,6 +15,12 @@ final class EditorStore: ObservableObject {
   @Published var error: String?
   @Published var locked = false
   private var database: NotebookDatabase?
+  private var redoTrail: [UUID: UUID] = [:]
+  private var preEditCursorUTF8: [UUID: Int] = [:]
+  private var postEditCursorUTF8: [UUID: Int] = [:]
+
+  var canUndo: Bool { book.current.parent != nil }
+  var canRedo: Bool { !book.children.isEmpty }
 
   init() {
     let dbURL = URL.applicationSupportDirectory.appending(path: "notebook.sqlite")
@@ -31,10 +37,27 @@ final class EditorStore: ObservableObject {
   }
 
   @discardableResult
-  func commit(_ edits: [Edit], base: UUID, origin: Origin) -> Bool {
-    mutate { database, book in
+  func commit(
+    _ edits: [Edit],
+    base: UUID,
+    origin: Origin,
+    preEditCursorUTF8: Int? = nil,
+    postEditCursorUTF8: Int? = nil
+  ) -> Bool {
+    let previousHead = book.head
+    let ok = mutate { database, book in
       try database.commit(edits, base: base, origin: origin, in: &book)
     }
+    if ok && book.head != previousHead {
+      redoTrail[previousHead] = book.head
+      if let preEditCursorUTF8 {
+        self.preEditCursorUTF8[book.head] = preEditCursorUTF8
+      }
+      if let postEditCursorUTF8 {
+        self.postEditCursorUTF8[book.head] = postEditCursorUTF8
+      }
+    }
+    return ok
   }
 
   @discardableResult
@@ -45,11 +68,40 @@ final class EditorStore: ObservableObject {
     }
   }
 
+  func undo() -> NSRange? {
+    guard let step = UndoGrouping.undoStep(in: book) else { return nil }
+    guard checkout(step.target) else { return nil }
+    for edge in step.traversedEdges {
+      redoTrail[edge.parent] = edge.child
+    }
+    let offset = preEditCursorUTF8[step.firstRevisionID] ?? step.cursorUTF8Offset
+    return offset.map {
+      UndoGrouping.utf16CursorRange(forUTF8Offset: $0, in: book.text)
+    }
+  }
+
+  func redo() -> NSRange? {
+    guard let step = UndoGrouping.redoStep(in: book, preferredChild: redoTrail) else { return nil }
+    guard checkout(step.target) else { return nil }
+    for edge in step.traversedEdges {
+      redoTrail[edge.parent] = edge.child
+    }
+    let offset = postEditCursorUTF8[step.target] ?? step.cursorUTF8Offset
+    return offset.map {
+      UndoGrouping.utf16CursorRange(forUTF8Offset: $0, in: book.text)
+    }
+  }
+
   @discardableResult
   func restore(_ id: UUID) -> Bool {
-    mutate { database, book in
+    let previousHead = book.head
+    let ok = mutate { database, book in
       try database.restore(id, in: &book)
     }
+    if ok && book.head != previousHead {
+      redoTrail[previousHead] = book.head
+    }
+    return ok
   }
 
   @discardableResult
@@ -68,10 +120,16 @@ final class EditorStore: ObservableObject {
     do {
       try database.reset(in: &next)
       book = next
+      redoTrail.removeAll()
+      preEditCursorUTF8.removeAll()
+      postEditCursorUTF8.removeAll()
       return true
     } catch {
       if next.head != previousHead {
         book = next
+        redoTrail.removeAll()
+        preEditCursorUTF8.removeAll()
+        postEditCursorUTF8.removeAll()
       }
       self.error = error.localizedDescription
       return false

@@ -38,17 +38,48 @@ struct Edit: Codable, Sendable, Equatable {
     return String(decoding: bytes, as: UTF8.self)
   }
 
-  static func between(_ old: String, _ new: String) -> Self {
+  static func between(_ old: String, _ new: String, preferredEndUTF8: Int? = nil) -> Self {
     let a = Array(old.unicodeScalars)
     let b = Array(new.unicodeScalars)
-    var first = 0
-    var lastA = a.count
-    var lastB = b.count
-    while first < min(lastA, lastB), a[first] == b[first] { first += 1 }
-    while lastA > first, lastB > first, a[lastA - 1] == b[lastB - 1] {
-      lastA -= 1
-      lastB -= 1
+    var maxPrefix = 0
+    while maxPrefix < min(a.count, b.count), a[maxPrefix] == b[maxPrefix] {
+      maxPrefix += 1
     }
+    var maxSuffix = 0
+    while maxSuffix < min(a.count, b.count),
+      a[a.count - 1 - maxSuffix] == b[b.count - 1 - maxSuffix]
+    {
+      maxSuffix += 1
+    }
+
+    let first: Int
+    let lastA: Int
+    let lastB: Int
+    let minLen = min(a.count, b.count)
+    if maxPrefix + maxSuffix > minLen {
+      // Pure insertion or deletion inside repeated scalars: disambiguate using post-edit caret.
+      let minFirst = minLen - maxSuffix
+      let insertedScalars = max(0, b.count - a.count)
+      let removedScalars = max(0, a.count - b.count)
+      if let preferredEndUTF8 {
+        var bytesSeen = 0
+        var targetEndScalar = 0
+        while targetEndScalar < b.count && bytesSeen < preferredEndUTF8 {
+          bytesSeen += b[targetEndScalar].utf8.count
+          targetEndScalar += 1
+        }
+        first = max(minFirst, min(maxPrefix, targetEndScalar - insertedScalars))
+      } else {
+        first = maxPrefix
+      }
+      lastA = first + removedScalars
+      lastB = first + insertedScalars
+    } else {
+      first = maxPrefix
+      lastA = a.count - maxSuffix
+      lastB = b.count - maxSuffix
+    }
+
     func string(_ scalars: ArraySlice<Unicode.Scalar>) -> String {
       String(String.UnicodeScalarView(scalars))
     }
@@ -205,11 +236,13 @@ struct Notebook: Codable, Sendable {
   }
 
   @discardableResult
-  mutating func commit(_ edits: [Edit], base: UUID, origin: Origin) throws -> Revision? {
+  mutating func commit(
+    _ edits: [Edit], base: UUID, origin: Origin, date: Date = Date()
+  ) throws -> Revision? {
     guard base == head else { throw NotebookError.staleRevision }
     let result = try edits.reduce(text) { try $1.apply(to: $0) }
     guard !Self.utf8Equal(result, text) else { return nil }
-    let revision = Revision(id: UUID(), parent: head, date: Date(), origin: origin, edits: edits)
+    let revision = Revision(id: UUID(), parent: head, date: date, origin: origin, edits: edits)
     revisions.append(revision)
     head = revision.id
     text = result
@@ -226,7 +259,7 @@ struct Notebook: Codable, Sendable {
   }
 
   @discardableResult
-  mutating func restore(_ id: UUID) throws -> Revision? {
-    try commit([.between(text, try content(at: id))], base: head, origin: .restoration)
+  mutating func restore(_ id: UUID, date: Date = Date()) throws -> Revision? {
+    try commit([.between(text, try content(at: id))], base: head, origin: .restoration, date: date)
   }
 }
