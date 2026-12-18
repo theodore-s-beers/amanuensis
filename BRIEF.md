@@ -53,8 +53,8 @@ The conversation and document are distinct. Conversational output does not becom
 
 ### Layout considerations
 
-- The relative sizes of the two panes should be adjustable.
-- Either pane should be capable of occupying most or all of the available screen.
+- The split view uses a fixed layout rather than resizable panes.
+- Swiping horizontally transitions between the split view and a full-screen view of either pane (the document editor in one direction, the agent conversation in the other).
 - Keyboard appearance and dismissal must be handled carefully.
 - The active input destination should always be clear.
 - The agent should be aware of the user's current text selection when relevant.
