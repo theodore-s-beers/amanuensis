@@ -32,6 +32,28 @@ enum HistorySearch {
     let identical: Bool
   }
 
+  struct DiffLine: Identifiable, Sendable, Equatable {
+    enum Kind: Sendable, Equatable {
+      case hunkHeader
+      case context
+      case removed
+      case added
+    }
+
+    let id: Int
+    let kind: Kind
+    let oldLineNumber: Int?
+    let newLineNumber: Int?
+    let text: String
+  }
+
+  struct StructuredDiff: Sendable, Equatable {
+    let lines: [DiffLine]
+    let linesAdded: Int
+    let linesRemoved: Int
+    let identical: Bool
+  }
+
   static func splitLines(_ text: String) -> [String] {
     guard !text.isEmpty else { return [] }
     return text.utf8
@@ -63,6 +85,7 @@ enum HistorySearch {
     query: String,
     in book: Notebook,
     caseSensitive: Bool = false,
+    includeAbandonedBranches: Bool = true,
     limit: Int = 20,
     offset: Int = 0
   ) throws -> SearchResult {
@@ -72,22 +95,37 @@ enum HistorySearch {
 
     let matcher = QueryMatcher(query: query, caseSensitive: caseSensitive)
     let branchIDs = currentBranchIDs(in: book)
-    var remainingChildren = childCounts(in: book)
-    let revisionByID = Dictionary(uniqueKeysWithValues: book.revisions.map { ($0.id, $0) })
+    let revisionsToWalk =
+      includeAbandonedBranches
+      ? book.revisions
+      : book.revisions.filter { branchIDs.contains($0.id) }
+    var remainingChildren: [UUID: Int] = [:]
+    for revision in revisionsToWalk {
+      if let parent = revision.parent {
+        remainingChildren[parent, default: 0] += 1
+      }
+    }
+    let revisionByID = Dictionary(uniqueKeysWithValues: revisionsToWalk.map { ($0.id, $0) })
 
     let headBytes = Array(book.text.utf8)
     let currentLineMatches = matcher.allLineMatches(in: headBytes)
-    let currentKeySet = Set(currentLineMatches.map(\.bytes))
+    var currentMatchByKey: [[UInt8]: LineMatch] = [:]
+    for match in currentLineMatches where currentMatchByKey[match.bytes] == nil {
+      currentMatchByKey[match.bytes] = match
+    }
+    let currentKeySet = Set(currentMatchByKey.keys)
 
     struct Entry {
       var firstRevisionID: UUID
       var firstDate: Date
       var lastPresentRevisionID: UUID
       var lastPresentDate: Date
+      var lastPresentSeq: Int
       var startLine: Int
       var endLine: Int
       var deletedInRevisionID: UUID?
       var deletedDate: Date?
+      var deletedSeq: Int?
       var onCurrentBranch: Bool
       var lastActivitySeq: Int
     }
@@ -100,10 +138,14 @@ enum HistorySearch {
     }
 
     var entries: [[UInt8]: Entry] = [:]
+    var entryLengths: Set<Int> = []
     var totalEntryBytes = 0
     var truncated = false
     var activeBytes: [UUID: [UInt8]] = [:]
     var activeDeletionBurst: [UUID: DeletionBurst] = [:]
+    var activeLineSpan: [UUID: (start: Int, end: Int)] = [:]
+    var revisionSeqByID: [UUID: Int] = [:]
+    revisionSeqByID.reserveCapacity(revisionsToWalk.count)
 
     func isRankedBefore(
       _ lhs: (key: [UInt8], value: Entry),
@@ -134,6 +176,7 @@ enum HistorySearch {
         keptBytes += key.count
       }
       entries = kept
+      entryLengths = Set(kept.keys.map(\.count))
       totalEntryBytes = keptBytes
     }
 
@@ -147,20 +190,36 @@ enum HistorySearch {
       trimEntries(limitCount: Self.maxRetainedMatches, limitBytes: Self.maxRetainedBytes)
     }
 
+    func registerNewEntryKey(_ key: [UInt8]) {
+      entryLengths.insert(key.count)
+      totalEntryBytes += key.count
+      pruneEntriesIfNeeded()
+    }
+
     func recordPresent(
       _ match: LineMatch,
       revision: Revision,
       onBranch: Bool,
       seq: Int
     ) {
+      let occurrenceSeq = revisionSeqByID[revision.id] ?? seq
       if var existing = entries[match.bytes] {
-        existing.lastPresentRevisionID = revision.id
-        existing.lastPresentDate = revision.date
-        existing.startLine = match.startLine
-        existing.endLine = match.endLine
-        existing.deletedInRevisionID = nil
-        existing.deletedDate = nil
-        existing.onCurrentBranch = existing.onCurrentBranch || onBranch
+        let existingLatestSeq = max(existing.lastPresentSeq, existing.deletedSeq ?? -1)
+        let supersedes =
+          (onBranch && !existing.onCurrentBranch)
+          || (onBranch == existing.onCurrentBranch
+            && (occurrenceSeq > existingLatestSeq || occurrenceSeq == existing.deletedSeq))
+        if supersedes {
+          existing.lastPresentRevisionID = revision.id
+          existing.lastPresentDate = revision.date
+          existing.lastPresentSeq = occurrenceSeq
+          existing.startLine = match.startLine
+          existing.endLine = match.endLine
+          existing.deletedInRevisionID = nil
+          existing.deletedDate = nil
+          existing.deletedSeq = nil
+          existing.onCurrentBranch = onBranch
+        }
         existing.lastActivitySeq = max(existing.lastActivitySeq, seq)
         entries[match.bytes] = existing
       } else {
@@ -169,14 +228,15 @@ enum HistorySearch {
           firstDate: revision.date,
           lastPresentRevisionID: revision.id,
           lastPresentDate: revision.date,
+          lastPresentSeq: occurrenceSeq,
           startLine: match.startLine,
           endLine: match.endLine,
           deletedInRevisionID: nil,
           deletedDate: nil,
+          deletedSeq: nil,
           onCurrentBranch: onBranch,
           lastActivitySeq: seq)
-        totalEntryBytes += match.bytes.count
-        pruneEntriesIfNeeded()
+        registerNewEntryKey(match.bytes)
       }
     }
 
@@ -187,14 +247,31 @@ enum HistorySearch {
       parentOnBranch: Bool,
       seq: Int
     ) {
+      let deletedOnBranch = branchIDs.contains(revision.id)
+      // Never attribute an abandoned branch's deletion to a current-branch occurrence,
+      // while still letting a newer current-branch occurrence supersede an older deletion.
+      if parentOnBranch && !deletedOnBranch {
+        recordPresent(match, revision: parentRev, onBranch: true, seq: seq)
+        return
+      }
+
+      let parentSeq = revisionSeqByID[parentRev.id] ?? seq
       if var existing = entries[match.bytes] {
-        existing.lastPresentRevisionID = parentRev.id
-        existing.lastPresentDate = parentRev.date
-        existing.startLine = match.startLine
-        existing.endLine = match.endLine
-        existing.deletedInRevisionID = revision.id
-        existing.deletedDate = revision.date
-        existing.onCurrentBranch = existing.onCurrentBranch || parentOnBranch
+        let existingLatestSeq = max(existing.lastPresentSeq, existing.deletedSeq ?? -1)
+        let supersedes =
+          (parentOnBranch && !existing.onCurrentBranch)
+          || (parentOnBranch == existing.onCurrentBranch && seq >= existingLatestSeq)
+        if supersedes {
+          existing.lastPresentRevisionID = parentRev.id
+          existing.lastPresentDate = parentRev.date
+          existing.lastPresentSeq = parentSeq
+          existing.startLine = match.startLine
+          existing.endLine = match.endLine
+          existing.deletedInRevisionID = revision.id
+          existing.deletedDate = revision.date
+          existing.deletedSeq = seq
+          existing.onCurrentBranch = parentOnBranch
+        }
         existing.lastActivitySeq = max(existing.lastActivitySeq, seq)
         entries[match.bytes] = existing
       } else {
@@ -203,32 +280,37 @@ enum HistorySearch {
           firstDate: parentRev.date,
           lastPresentRevisionID: parentRev.id,
           lastPresentDate: parentRev.date,
+          lastPresentSeq: parentSeq,
           startLine: match.startLine,
           endLine: match.endLine,
           deletedInRevisionID: revision.id,
           deletedDate: revision.date,
+          deletedSeq: seq,
           onCurrentBranch: parentOnBranch,
           lastActivitySeq: seq)
-        totalEntryBytes += match.bytes.count
-        pruneEntriesIfNeeded()
+        registerNewEntryKey(match.bytes)
       }
     }
 
     let queryContainsNewline = query.utf8.contains(0x0A)
 
-    for (seq, revision) in book.revisions.enumerated() {
+    for (seq, revision) in revisionsToWalk.enumerated() {
+      revisionSeqByID[revision.id] = seq
       var running: [UInt8]
       var nextDeletionBurst: DeletionBurst? = nil
+      var nextLineSpan: (start: Int, end: Int)? = nil
       if let parentID = revision.parent {
         guard let parentBuffer = activeBytes[parentID] else {
           throw NotebookError.invalidHistory
         }
         let parentBurst = activeDeletionBurst[parentID]
+        let parentLineSpan = activeLineSpan[parentID]
         let remaining = (remainingChildren[parentID] ?? 1) - 1
         if remaining == 0 {
           remainingChildren.removeValue(forKey: parentID)
           activeBytes.removeValue(forKey: parentID)
           activeDeletionBurst.removeValue(forKey: parentID)
+          activeLineSpan.removeValue(forKey: parentID)
         } else {
           remainingChildren[parentID] = remaining
         }
@@ -355,6 +437,87 @@ enum HistorySearch {
             }
           }
 
+          // Refresh any already-recorded historical passage recreated by this edit (insertion,
+          // typo correction, backspace, or newline split), while reusing the cached line span
+          // across consecutive same-line edits so long growing lines stay O(1).
+          if !queryContainsNewline && !entries.isEmpty {
+            let insertedHasNewline = edit.inserted.utf8.contains(0x0A)
+            if !insertedHasNewline {
+              let lineStart: Int
+              let lineEnd: Int
+              if let prevSpan = parentLineSpan,
+                editStart >= prevSpan.start,
+                editOldEnd <= prevSpan.end,
+                !edit.removed.utf8.contains(0x0A)
+              {
+                lineStart = prevSpan.start
+                lineEnd = prevSpan.end + (insertedLen - removedLen)
+              } else {
+                var start = editStart
+                while start > 0 && running[start - 1] != 0x0A { start -= 1 }
+                var end = editNewEnd
+                while end < running.count && running[end] != 0x0A { end += 1 }
+                lineStart = start
+                lineEnd = end
+              }
+              nextLineSpan = (lineStart, lineEnd)
+              if entryLengths.contains(lineEnd - lineStart) {
+                let lineBytes = Array(running[lineStart..<lineEnd])
+                if entries[lineBytes] != nil {
+                  var lineNum = 1
+                  var idx = 0
+                  while idx < lineStart {
+                    if running[idx] == 0x0A { lineNum += 1 }
+                    idx += 1
+                  }
+                  recordPresent(
+                    LineMatch(bytes: lineBytes, startLine: lineNum, endLine: lineNum),
+                    revision: revision, onBranch: onBranch, seq: seq)
+                }
+              }
+            } else {
+              var spanStart = editStart
+              while spanStart > 0 && running[spanStart - 1] != 0x0A { spanStart -= 1 }
+              var spanEnd = editNewEnd
+              while spanEnd < running.count && running[spanEnd] != 0x0A { spanEnd += 1 }
+
+              var baseLineNum: Int? = nil
+              var lineOffset = 0
+              var pos = spanStart
+              var lastLineStart = spanStart
+              while pos <= spanEnd {
+                var end = pos
+                while end < spanEnd && running[end] != 0x0A { end += 1 }
+                lastLineStart = pos
+                if entryLengths.contains(end - pos) {
+                  let lineBytes = Array(running[pos..<end])
+                  if entries[lineBytes] != nil {
+                    let startLineNum: Int
+                    if let cached = baseLineNum {
+                      startLineNum = cached + lineOffset
+                    } else {
+                      var count = 1
+                      var idx = 0
+                      while idx < spanStart {
+                        if running[idx] == 0x0A { count += 1 }
+                        idx += 1
+                      }
+                      baseLineNum = count
+                      startLineNum = count + lineOffset
+                    }
+                    recordPresent(
+                      LineMatch(bytes: lineBytes, startLine: startLineNum, endLine: startLineNum),
+                      revision: revision, onBranch: onBranch, seq: seq)
+                  }
+                }
+                if end >= spanEnd { break }
+                pos = end + 1
+                lineOffset += 1
+              }
+              nextLineSpan = (lastLineStart, spanEnd)
+            }
+          }
+
           if let burst = activeBurstForEdit {
             if startedNewBurst {
               for peak in burst.peaks where !deletedKeysInThisRevision.contains(peak.bytes) {
@@ -415,6 +578,9 @@ enum HistorySearch {
         if let nextDeletionBurst {
           activeDeletionBurst[revision.id] = nextDeletionBurst
         }
+        if let nextLineSpan {
+          activeLineSpan[revision.id] = nextLineSpan
+        }
       }
     }
 
@@ -433,8 +599,22 @@ enum HistorySearch {
       let available = sorted.count - safeOffset
       let pageSize = min(limit, available)
       let page = sorted[safeOffset..<(safeOffset + pageSize)]
+      let headDate = revisionByID[book.head]?.date ?? book.current.date
       matches = page.map { key, entry in
-        let isPresent = currentKeySet.contains(key)
+        if let headMatch = currentMatchByKey[key] {
+          return Match(
+            text: String(decoding: key, as: UTF8.self),
+            firstRevisionID: entry.firstRevisionID,
+            firstDate: entry.firstDate,
+            lastPresentRevisionID: book.head,
+            lastPresentDate: headDate,
+            startLine: headMatch.startLine,
+            endLine: headMatch.endLine,
+            deletedInRevisionID: nil,
+            deletedDate: nil,
+            inCurrentDocument: true,
+            onCurrentBranch: true)
+        }
         return Match(
           text: String(decoding: key, as: UTF8.self),
           firstRevisionID: entry.firstRevisionID,
@@ -443,10 +623,10 @@ enum HistorySearch {
           lastPresentDate: entry.lastPresentDate,
           startLine: entry.startLine,
           endLine: entry.endLine,
-          deletedInRevisionID: isPresent ? nil : entry.deletedInRevisionID,
-          deletedDate: isPresent ? nil : entry.deletedDate,
-          inCurrentDocument: isPresent,
-          onCurrentBranch: entry.onCurrentBranch)
+          deletedInRevisionID: entry.deletedInRevisionID,
+          deletedDate: entry.deletedDate,
+          inCurrentDocument: false,
+          onCurrentBranch: branchIDs.contains(entry.lastPresentRevisionID))
       }
       hasMore = pageSize < available
     }
@@ -459,8 +639,30 @@ enum HistorySearch {
   }
 
   static func diff(from oldText: String, to newText: String, contextLines: Int = 3) -> DiffResult {
-    if oldText.utf8.count == newText.utf8.count && oldText.utf8.elementsEqual(newText.utf8) {
+    let structured = structuredDiff(from: oldText, to: newText, contextLines: contextLines)
+    if structured.identical {
       return DiffResult(unified: "", linesAdded: 0, linesRemoved: 0, identical: true)
+    }
+    let unified = structured.lines.map { line -> String in
+      switch line.kind {
+      case .hunkHeader: return line.text
+      case .context: return " " + line.text
+      case .removed: return "-" + line.text
+      case .added: return "+" + line.text
+      }
+    }.joined(separator: "\n")
+    return DiffResult(
+      unified: unified,
+      linesAdded: structured.linesAdded,
+      linesRemoved: structured.linesRemoved,
+      identical: false)
+  }
+
+  static func structuredDiff(
+    from oldText: String, to newText: String, contextLines: Int = 3
+  ) -> StructuredDiff {
+    if oldText.utf8.count == newText.utf8.count && oldText.utf8.elementsEqual(newText.utf8) {
+      return StructuredDiff(lines: [], linesAdded: 0, linesRemoved: 0, identical: true)
     }
 
     let oldLines = splitLineBytes(oldText)
@@ -553,7 +755,7 @@ enum HistorySearch {
     }
 
     guard !changeIndices.isEmpty else {
-      return DiffResult(unified: "", linesAdded: 0, linesRemoved: 0, identical: false)
+      return StructuredDiff(lines: [], linesAdded: 0, linesRemoved: 0, identical: false)
     }
 
     let ctx = max(0, contextLines)
@@ -588,24 +790,54 @@ enum HistorySearch {
     oldLineAt[ops.count] = oLine
     newLineAt[ops.count] = nLine
 
-    var out: [String] = []
+    var lines: [DiffLine] = []
+    var nextID = 0
     for (lo, hi) in ranges {
       let oldStart = oldLineAt[lo]
       let newStart = newLineAt[lo]
       let oldCount = oldLineAt[hi + 1] - oldStart
       let newCount = newLineAt[hi + 1] - newStart
-      out.append("@@ -\(oldStart),\(oldCount) +\(newStart),\(newCount) @@")
+      lines.append(
+        DiffLine(
+          id: nextID,
+          kind: .hunkHeader,
+          oldLineNumber: nil,
+          newLineNumber: nil,
+          text: "@@ -\(oldStart),\(oldCount) +\(newStart),\(newCount) @@"))
+      nextID += 1
       for idx in lo...hi {
         switch ops[idx] {
-        case .equal(let line): out.append(" " + String(decoding: line, as: UTF8.self))
-        case .delete(let line): out.append("-" + String(decoding: line, as: UTF8.self))
-        case .insert(let line): out.append("+" + String(decoding: line, as: UTF8.self))
+        case .equal(let line):
+          lines.append(
+            DiffLine(
+              id: nextID,
+              kind: .context,
+              oldLineNumber: oldLineAt[idx],
+              newLineNumber: newLineAt[idx],
+              text: String(decoding: line, as: UTF8.self)))
+        case .delete(let line):
+          lines.append(
+            DiffLine(
+              id: nextID,
+              kind: .removed,
+              oldLineNumber: oldLineAt[idx],
+              newLineNumber: nil,
+              text: String(decoding: line, as: UTF8.self)))
+        case .insert(let line):
+          lines.append(
+            DiffLine(
+              id: nextID,
+              kind: .added,
+              oldLineNumber: nil,
+              newLineNumber: newLineAt[idx],
+              text: String(decoding: line, as: UTF8.self)))
         }
+        nextID += 1
       }
     }
 
-    return DiffResult(
-      unified: out.joined(separator: "\n"),
+    return StructuredDiff(
+      lines: lines,
       linesAdded: added,
       linesRemoved: removed,
       identical: false)
