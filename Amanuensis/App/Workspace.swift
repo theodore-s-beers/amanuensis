@@ -158,13 +158,23 @@ struct Workspace: View {
                 Text(message.fromWriter ? "You" : "Assistant").font(.caption.bold())
                 Text(message.text).textSelection(.enabled)
                 if let proposal = message.proposal {
-                  if !proposal.edit.removed.isEmpty {
-                    Text(proposal.edit.removed).strikethrough().foregroundStyle(.secondary)
+                  ForEach(Array(proposal.edits.enumerated()), id: \.offset) { _, edit in
+                    VStack(alignment: .leading, spacing: 2) {
+                      if !edit.removed.isEmpty {
+                        Text(edit.removed).strikethrough().foregroundStyle(.secondary)
+                      }
+                      if !edit.inserted.isEmpty {
+                        Text(edit.inserted).foregroundStyle(.tint)
+                      }
+                    }
                   }
-                  Text(proposal.edit.inserted).foregroundStyle(.tint)
-                  Button(proposal.base == store.book.head ? "Apply edit" : "Earlier proposal") {
+                  Button(
+                    proposal.base == store.book.head
+                      ? (proposal.edits.count == 1 ? "Apply edit" : "Apply edits")
+                      : "Earlier proposal"
+                  ) {
                     selection = nil
-                    store.commit([proposal.edit], base: proposal.base, origin: .assistant)
+                    store.commit(proposal.edits, base: proposal.base, origin: .assistant)
                   }.disabled(proposal.base != store.book.head)
                 }
               }.id(message.id)

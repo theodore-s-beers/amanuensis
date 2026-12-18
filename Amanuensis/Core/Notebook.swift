@@ -13,15 +13,14 @@ enum NotebookError: LocalizedError {
 }
 
 // All offsets are UTF-8 byte offsets at Unicode scalar boundaries.
-struct Edit: Codable {
+struct Edit: Codable, Sendable, Equatable {
   let offset: Int
   let removed: String
   let inserted: String
 
   var inverse: Self { Self(offset: offset, removed: inserted, inserted: removed) }
 
-  func apply(to text: String) throws -> String {
-    let bytes = Array(text.utf8)
+  func apply(to bytes: inout [UInt8]) throws {
     guard offset >= 0, offset <= bytes.count, removed.utf8.count <= bytes.count - offset else {
       throw NotebookError.invalidRange
     }
@@ -30,9 +29,13 @@ struct Edit: Codable {
     guard boundary(offset), boundary(end), bytes[offset..<end].elementsEqual(removed.utf8) else {
       throw NotebookError.invalidRange
     }
-    var result = bytes
-    result.replaceSubrange(offset..<end, with: inserted.utf8)
-    return String(decoding: result, as: UTF8.self)
+    bytes.replaceSubrange(offset..<end, with: inserted.utf8)
+  }
+
+  func apply(to text: String) throws -> String {
+    var bytes = Array(text.utf8)
+    try apply(to: &bytes)
+    return String(decoding: bytes, as: UTF8.self)
   }
 
   static func between(_ old: String, _ new: String) -> Self {
@@ -55,9 +58,9 @@ struct Edit: Codable {
   }
 }
 
-enum Origin: String, Codable { case writer, assistant, restoration }
+enum Origin: String, Codable, Sendable { case writer, assistant, restoration }
 
-struct Revision: Identifiable, Codable {
+struct Revision: Identifiable, Codable, Sendable {
   let id: UUID
   let parent: UUID?
   let date: Date
@@ -65,19 +68,47 @@ struct Revision: Identifiable, Codable {
   let edits: [Edit]
 }
 
-struct Proposal: Codable {
+struct Proposal: Codable, Sendable {
   let base: UUID
-  let edit: Edit
+  let edits: [Edit]
+
+  init(base: UUID, edits: [Edit]) {
+    self.base = base
+    self.edits = edits
+  }
+
+  init(base: UUID, edit: Edit) {
+    self.base = base
+    self.edits = [edit]
+  }
+
+  private enum CodingKeys: String, CodingKey { case base, edits, edit }
+
+  init(from decoder: Decoder) throws {
+    let container = try decoder.container(keyedBy: CodingKeys.self)
+    base = try container.decode(UUID.self, forKey: .base)
+    if let edits = try container.decodeIfPresent([Edit].self, forKey: .edits) {
+      self.edits = edits
+    } else {
+      self.edits = [try container.decode(Edit.self, forKey: .edit)]
+    }
+  }
+
+  func encode(to encoder: Encoder) throws {
+    var container = encoder.container(keyedBy: CodingKeys.self)
+    try container.encode(base, forKey: .base)
+    try container.encode(edits, forKey: .edits)
+  }
 }
 
-struct Message: Identifiable, Codable {
+struct Message: Identifiable, Codable, Sendable {
   var id = UUID()
   let fromWriter: Bool
   let text: String
   var proposal: Proposal?
 }
 
-struct Notebook: Codable {
+struct Notebook: Codable, Sendable {
   private(set) var revisions: [Revision]
   private(set) var head: UUID
   private(set) var text = ""
@@ -151,8 +182,10 @@ struct Notebook: Codable {
       throw NotebookError.invalidHistory
     }
     for message in messages {
-      if let base = message.proposal?.base, !knownIDs.contains(base) {
-        throw NotebookError.invalidHistory
+      if let proposal = message.proposal {
+        guard knownIDs.contains(proposal.base), !proposal.edits.isEmpty else {
+          throw NotebookError.invalidHistory
+        }
       }
     }
   }

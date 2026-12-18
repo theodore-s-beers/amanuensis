@@ -1,22 +1,922 @@
 import Foundation
 
 enum HistorySearch {
-  static func recoverLine(containing phrase: String, in book: Notebook) throws -> Message {
-    if !phrase.isEmpty {
-      for revision in book.revisions.reversed() {
-        let prior = try book.content(at: revision.id)
-        if let line = prior.components(separatedBy: "\n").first(where: {
-          $0.localizedCaseInsensitiveContains(phrase)
-        }) {
-          let separator = book.text.isEmpty || book.text.hasSuffix("\n") ? "" : "\n"
-          let edit = Edit(offset: book.text.utf8.count, removed: "", inserted: separator + line)
-          return Message(
-            fromWriter: false,
-            text: "Found in the revision from \(revision.date.formatted()). Append this line?",
-            proposal: Proposal(base: book.head, edit: edit))
+  struct Match: Sendable, Equatable {
+    let text: String
+    let firstRevisionID: UUID
+    let firstDate: Date
+    let lastPresentRevisionID: UUID
+    let lastPresentDate: Date
+    let startLine: Int
+    let endLine: Int
+    let deletedInRevisionID: UUID?
+    let deletedDate: Date?
+    let inCurrentDocument: Bool
+    let onCurrentBranch: Bool
+  }
+
+  struct SearchResult: Sendable, Equatable {
+    let matches: [Match]
+    let totalCount: Int
+    let hasMore: Bool
+    let truncated: Bool
+  }
+
+  private static let maxRetainedMatches = 1_000
+  private static let maxRetainedBytes = 8 * 1024 * 1024
+
+  struct DiffResult: Sendable, Equatable {
+    let unified: String
+    let linesAdded: Int
+    let linesRemoved: Int
+    let identical: Bool
+  }
+
+  static func splitLines(_ text: String) -> [String] {
+    guard !text.isEmpty else { return [] }
+    return text.utf8
+      .split(separator: 0x0A, omittingEmptySubsequences: false)
+      .map { String(decoding: $0, as: UTF8.self) }
+  }
+
+  static func currentBranchIDs(in book: Notebook) -> Set<UUID> {
+    var ids: Set<UUID> = []
+    var next: UUID? = book.head
+    for revision in book.revisions.reversed() where revision.id == next {
+      ids.insert(revision.id)
+      next = revision.parent
+    }
+    return ids
+  }
+
+  static func childCounts(in book: Notebook) -> [UUID: Int] {
+    var counts: [UUID: Int] = [:]
+    for revision in book.revisions {
+      if let parent = revision.parent {
+        counts[parent, default: 0] += 1
+      }
+    }
+    return counts
+  }
+
+  static func search(
+    query: String,
+    in book: Notebook,
+    caseSensitive: Bool = false,
+    limit: Int = 20,
+    offset: Int = 0
+  ) throws -> SearchResult {
+    guard !query.isEmpty, limit > 0 else {
+      return SearchResult(matches: [], totalCount: 0, hasMore: false, truncated: false)
+    }
+
+    let matcher = QueryMatcher(query: query, caseSensitive: caseSensitive)
+    let branchIDs = currentBranchIDs(in: book)
+    var remainingChildren = childCounts(in: book)
+    let revisionByID = Dictionary(uniqueKeysWithValues: book.revisions.map { ($0.id, $0) })
+
+    let headBytes = Array(book.text.utf8)
+    let currentLineMatches = matcher.allLineMatches(in: headBytes)
+    let currentKeySet = Set(currentLineMatches.map(\.bytes))
+
+    struct Entry {
+      var firstRevisionID: UUID
+      var firstDate: Date
+      var lastPresentRevisionID: UUID
+      var lastPresentDate: Date
+      var startLine: Int
+      var endLine: Int
+      var deletedInRevisionID: UUID?
+      var deletedDate: Date?
+      var onCurrentBranch: Bool
+      var lastActivitySeq: Int
+    }
+
+    struct DeletionBurst {
+      var pos: Int
+      var peaks: [LineMatch]
+      let revision: Revision
+      let onBranch: Bool
+    }
+
+    var entries: [[UInt8]: Entry] = [:]
+    var totalEntryBytes = 0
+    var truncated = false
+    var activeBytes: [UUID: [UInt8]] = [:]
+    var activeDeletionBurst: [UUID: DeletionBurst] = [:]
+
+    func isRankedBefore(
+      _ lhs: (key: [UInt8], value: Entry),
+      _ rhs: (key: [UInt8], value: Entry)
+    ) -> Bool {
+      let lhsPriority =
+        (currentKeySet.contains(lhs.key) || lhs.value.deletedInRevisionID != nil) ? 1 : 0
+      let rhsPriority =
+        (currentKeySet.contains(rhs.key) || rhs.value.deletedInRevisionID != nil) ? 1 : 0
+      if lhsPriority != rhsPriority { return lhsPriority > rhsPriority }
+      if lhs.value.lastActivitySeq != rhs.value.lastActivitySeq {
+        return lhs.value.lastActivitySeq > rhs.value.lastActivitySeq
+      }
+      return lhs.key.lexicographicallyPrecedes(rhs.key)
+    }
+
+    func trimEntries(limitCount: Int, limitBytes: Int) {
+      let ranked = entries.sorted(by: isRankedBefore)
+      var kept: [[UInt8]: Entry] = [:]
+      kept.reserveCapacity(min(ranked.count, limitCount))
+      var keptBytes = 0
+      for (key, value) in ranked {
+        if kept.count >= limitCount || (keptBytes + key.count > limitBytes && !kept.isEmpty) {
+          truncated = true
+          break
+        }
+        kept[key] = value
+        keptBytes += key.count
+      }
+      entries = kept
+      totalEntryBytes = keptBytes
+    }
+
+    func pruneEntriesIfNeeded() {
+      guard
+        entries.count > Self.maxRetainedMatches * 2
+          || totalEntryBytes > Self.maxRetainedBytes * 2
+      else {
+        return
+      }
+      trimEntries(limitCount: Self.maxRetainedMatches, limitBytes: Self.maxRetainedBytes)
+    }
+
+    func recordPresent(
+      _ match: LineMatch,
+      revision: Revision,
+      onBranch: Bool,
+      seq: Int
+    ) {
+      if var existing = entries[match.bytes] {
+        existing.lastPresentRevisionID = revision.id
+        existing.lastPresentDate = revision.date
+        existing.startLine = match.startLine
+        existing.endLine = match.endLine
+        existing.deletedInRevisionID = nil
+        existing.deletedDate = nil
+        existing.onCurrentBranch = existing.onCurrentBranch || onBranch
+        existing.lastActivitySeq = max(existing.lastActivitySeq, seq)
+        entries[match.bytes] = existing
+      } else {
+        entries[match.bytes] = Entry(
+          firstRevisionID: revision.id,
+          firstDate: revision.date,
+          lastPresentRevisionID: revision.id,
+          lastPresentDate: revision.date,
+          startLine: match.startLine,
+          endLine: match.endLine,
+          deletedInRevisionID: nil,
+          deletedDate: nil,
+          onCurrentBranch: onBranch,
+          lastActivitySeq: seq)
+        totalEntryBytes += match.bytes.count
+        pruneEntriesIfNeeded()
+      }
+    }
+
+    func recordDeleted(
+      _ match: LineMatch,
+      parentRev: Revision,
+      deletedIn revision: Revision,
+      parentOnBranch: Bool,
+      seq: Int
+    ) {
+      if var existing = entries[match.bytes] {
+        existing.lastPresentRevisionID = parentRev.id
+        existing.lastPresentDate = parentRev.date
+        existing.startLine = match.startLine
+        existing.endLine = match.endLine
+        existing.deletedInRevisionID = revision.id
+        existing.deletedDate = revision.date
+        existing.onCurrentBranch = existing.onCurrentBranch || parentOnBranch
+        existing.lastActivitySeq = max(existing.lastActivitySeq, seq)
+        entries[match.bytes] = existing
+      } else {
+        entries[match.bytes] = Entry(
+          firstRevisionID: parentRev.id,
+          firstDate: parentRev.date,
+          lastPresentRevisionID: parentRev.id,
+          lastPresentDate: parentRev.date,
+          startLine: match.startLine,
+          endLine: match.endLine,
+          deletedInRevisionID: revision.id,
+          deletedDate: revision.date,
+          onCurrentBranch: parentOnBranch,
+          lastActivitySeq: seq)
+        totalEntryBytes += match.bytes.count
+        pruneEntriesIfNeeded()
+      }
+    }
+
+    let queryContainsNewline = query.utf8.contains(0x0A)
+
+    for (seq, revision) in book.revisions.enumerated() {
+      var running: [UInt8]
+      var nextDeletionBurst: DeletionBurst? = nil
+      if let parentID = revision.parent {
+        guard let parentBuffer = activeBytes[parentID] else {
+          throw NotebookError.invalidHistory
+        }
+        let parentBurst = activeDeletionBurst[parentID]
+        let remaining = (remainingChildren[parentID] ?? 1) - 1
+        if remaining == 0 {
+          remainingChildren.removeValue(forKey: parentID)
+          activeBytes.removeValue(forKey: parentID)
+          activeDeletionBurst.removeValue(forKey: parentID)
+        } else {
+          remainingChildren[parentID] = remaining
+        }
+        running = parentBuffer
+
+        let onBranch = branchIDs.contains(revision.id)
+        let parentRev = revisionByID[parentID] ?? revision
+        let parentOnBranch = branchIDs.contains(parentID)
+
+        if revision.edits.count == 1, let edit = revision.edits.first {
+          // Single-edit fast path: before state is parentRev, after state is revision.
+          let removedLen = edit.removed.utf8.count
+          let insertedLen = edit.inserted.utf8.count
+          let editStart = edit.offset
+          let editOldEnd = editStart + removedLen
+          let editNewEnd = editStart + insertedLen
+
+          let beforeLo = scalarFloor(running, editStart - matcher.margin)
+          let beforeHi = scalarCeil(running, editOldEnd + matcher.margin)
+          let beforeRanges = matcher.matchRanges(in: running, lo: beforeLo, hi: beforeHi)
+
+          // Capture the pre-edit matching line on any removal/replacement, while only continuing
+          // or propagating deletion bursts across pure deletions.
+          var startedNewBurst = false
+          var activeBurstForEdit: DeletionBurst? = nil
+          if removedLen > 0 && !queryContainsNewline {
+            let crossesNewline = edit.removed.utf8.contains(0x0A)
+            let continuingSameLine =
+              insertedLen == 0
+              && !crossesNewline
+              && parentBurst != nil
+              && (parentBurst!.pos == editStart || parentBurst!.pos == editOldEnd)
+
+            if continuingSameLine, var burst = parentBurst {
+              burst.pos = editStart
+              activeBurstForEdit = burst
+            } else {
+              let span = enclosingLinesSpan(in: running, start: editStart, end: editOldEnd)
+              let peakRanges = matcher.matchRanges(
+                in: running, lo: span.lowerBound, hi: span.upperBound)
+              let peaks = peakRanges.isEmpty ? [] : extractLineMatches(in: running, ranges: peakRanges)
+              activeBurstForEdit = DeletionBurst(
+                pos: editStart, peaks: peaks, revision: parentRev, onBranch: parentOnBranch)
+              startedNewBurst = true
+            }
+          }
+
+          let beforeOverlaps =
+            removedLen > 0
+            && beforeRanges.contains { rangeOverlaps($0, editStart..<editOldEnd) }
+          let beforeMatches: [LineMatch] =
+            beforeRanges.isEmpty ? [] : extractLineMatches(in: running, ranges: beforeRanges)
+
+          try edit.apply(to: &running)
+
+          let afterLo = scalarFloor(running, editStart - matcher.margin)
+          let afterHi = scalarCeil(running, editNewEnd + matcher.margin)
+          let afterRanges = matcher.matchRanges(in: running, lo: afterLo, hi: afterHi)
+
+          var deletedKeysInThisRevision: Set<[UInt8]> = []
+          var usedBurstPeaks = false
+
+          if !(beforeRanges.isEmpty && afterRanges.isEmpty) {
+            let afterOverlaps =
+              insertedLen > 0
+              && afterRanges.contains { rangeOverlaps($0, editStart..<editNewEnd) }
+            let pureSameLineGrowth: Bool
+            if removedLen == 0
+              && !queryContainsNewline
+              && !edit.inserted.utf8.contains(0x0A)
+              && !afterRanges.isEmpty
+            {
+              if !beforeRanges.isEmpty {
+                pureSameLineGrowth = true
+              } else {
+                pureSameLineGrowth = hasMatchOnSameLineOutside(
+                  matcher: matcher, in: running, excludeStart: editStart, excludeEnd: editNewEnd)
+              }
+            } else {
+              pureSameLineGrowth = false
+            }
+
+            if !pureSameLineGrowth
+              && (beforeRanges.count != afterRanges.count || beforeOverlaps || afterOverlaps)
+            {
+              var delta: [[UInt8]: Int] = [:]
+              var parentLineInfo: [[UInt8]: LineMatch] = [:]
+              var finalLineInfo: [[UInt8]: LineMatch] = [:]
+
+              for match in beforeMatches {
+                delta[match.bytes, default: 0] -= 1
+                parentLineInfo[match.bytes] = match
+              }
+              if !afterRanges.isEmpty {
+                for match in extractLineMatches(in: running, ranges: afterRanges) {
+                  delta[match.bytes, default: 0] += 1
+                  finalLineInfo[match.bytes] = match
+                }
+              }
+
+              for (key, change) in delta where change != 0 {
+                if change > 0, let info = finalLineInfo[key] {
+                  recordPresent(info, revision: revision, onBranch: onBranch, seq: seq)
+                } else if change < 0, let info = parentLineInfo[key] {
+                  if let burst = activeBurstForEdit, !burst.peaks.isEmpty {
+                    // Promote the full pre-deletion peak as the deleted passage instead of a stub fragment.
+                    if !usedBurstPeaks {
+                      for peak in burst.peaks {
+                        recordDeleted(
+                          peak, parentRev: burst.revision, deletedIn: revision,
+                          parentOnBranch: burst.onBranch, seq: seq)
+                        deletedKeysInThisRevision.insert(peak.bytes)
+                      }
+                      usedBurstPeaks = true
+                    }
+                  } else {
+                    recordDeleted(
+                      info, parentRev: parentRev, deletedIn: revision,
+                      parentOnBranch: parentOnBranch, seq: seq)
+                    deletedKeysInThisRevision.insert(info.bytes)
+                  }
+                }
+              }
+            }
+          }
+
+          if let burst = activeBurstForEdit {
+            if startedNewBurst {
+              for peak in burst.peaks where !deletedKeysInThisRevision.contains(peak.bytes) {
+                recordPresent(peak, revision: burst.revision, onBranch: burst.onBranch, seq: seq)
+              }
+            }
+            if insertedLen == 0 {
+              nextDeletionBurst = burst
+            }
+          }
+        } else {
+          // Multi-edit revision: compare full parent and final states so line numbers are exact.
+          let parentSnapshot = running
+          for edit in revision.edits {
+            try edit.apply(to: &running)
+          }
+
+          let beforeMatches = matcher.allLineMatches(in: parentSnapshot)
+          let afterMatches = matcher.allLineMatches(in: running)
+
+          var delta: [[UInt8]: Int] = [:]
+          var parentLineInfo: [[UInt8]: LineMatch] = [:]
+          var finalLineInfo: [[UInt8]: LineMatch] = [:]
+
+          for match in beforeMatches {
+            delta[match.bytes, default: 0] -= 1
+            parentLineInfo[match.bytes] = match
+          }
+          for match in afterMatches {
+            delta[match.bytes, default: 0] += 1
+            finalLineInfo[match.bytes] = match
+          }
+
+          for (key, change) in delta where change != 0 {
+            if change > 0, let info = finalLineInfo[key] {
+              recordPresent(info, revision: revision, onBranch: onBranch, seq: seq)
+            } else if change < 0, let info = parentLineInfo[key] {
+              recordDeleted(
+                info, parentRev: parentRev, deletedIn: revision,
+                parentOnBranch: parentOnBranch, seq: seq)
+            }
+          }
+        }
+      } else {
+        running = []
+      }
+
+      let isLeaf = remainingChildren[revision.id] == nil
+      if isLeaf || revision.id == book.head {
+        let onBranch = branchIDs.contains(revision.id)
+        for match in matcher.allLineMatches(in: running) {
+          recordPresent(match, revision: revision, onBranch: onBranch, seq: seq)
+        }
+      }
+
+      if !isLeaf {
+        activeBytes[revision.id] = running
+        if let nextDeletionBurst {
+          activeDeletionBurst[revision.id] = nextDeletionBurst
         }
       }
     }
-    return Message(fromWriter: false, text: "No recorded line matches “\(phrase)”.")
+
+    if entries.count > Self.maxRetainedMatches || totalEntryBytes > Self.maxRetainedBytes {
+      trimEntries(limitCount: Self.maxRetainedMatches, limitBytes: Self.maxRetainedBytes)
+    }
+
+    let sorted = entries.sorted(by: isRankedBefore)
+    let safeOffset = max(0, offset)
+    let matches: [Match]
+    let hasMore: Bool
+    if safeOffset >= sorted.count {
+      matches = []
+      hasMore = false
+    } else {
+      let available = sorted.count - safeOffset
+      let pageSize = min(limit, available)
+      let page = sorted[safeOffset..<(safeOffset + pageSize)]
+      matches = page.map { key, entry in
+        let isPresent = currentKeySet.contains(key)
+        return Match(
+          text: String(decoding: key, as: UTF8.self),
+          firstRevisionID: entry.firstRevisionID,
+          firstDate: entry.firstDate,
+          lastPresentRevisionID: entry.lastPresentRevisionID,
+          lastPresentDate: entry.lastPresentDate,
+          startLine: entry.startLine,
+          endLine: entry.endLine,
+          deletedInRevisionID: isPresent ? nil : entry.deletedInRevisionID,
+          deletedDate: isPresent ? nil : entry.deletedDate,
+          inCurrentDocument: isPresent,
+          onCurrentBranch: entry.onCurrentBranch)
+      }
+      hasMore = pageSize < available
+    }
+
+    return SearchResult(
+      matches: matches,
+      totalCount: sorted.count,
+      hasMore: hasMore,
+      truncated: truncated)
+  }
+
+  static func diff(from oldText: String, to newText: String, contextLines: Int = 3) -> DiffResult {
+    if oldText.utf8.count == newText.utf8.count && oldText.utf8.elementsEqual(newText.utf8) {
+      return DiffResult(unified: "", linesAdded: 0, linesRemoved: 0, identical: true)
+    }
+
+    let oldLines = splitLineBytes(oldText)
+    let newLines = splitLineBytes(newText)
+
+    var prefix = 0
+    while prefix < oldLines.count, prefix < newLines.count, oldLines[prefix] == newLines[prefix] {
+      prefix += 1
+    }
+
+    var oldEnd = oldLines.count
+    var newEnd = newLines.count
+    while oldEnd > prefix, newEnd > prefix, oldLines[oldEnd - 1] == newLines[newEnd - 1] {
+      oldEnd -= 1
+      newEnd -= 1
+    }
+
+    enum Op {
+      case equal([UInt8])
+      case delete([UInt8])
+      case insert([UInt8])
+    }
+
+    var ops: [Op] = []
+    ops.reserveCapacity(oldLines.count + newLines.count)
+    for i in 0..<prefix { ops.append(.equal(oldLines[i])) }
+
+    let midOld = Array(oldLines[prefix..<oldEnd])
+    let midNew = Array(newLines[prefix..<newEnd])
+
+    if midOld.count * midNew.count <= 2_000_000 {
+      let m = midOld.count
+      let n = midNew.count
+      var lcs = Array(repeating: Array(repeating: 0, count: n + 1), count: m + 1)
+      if m > 0 && n > 0 {
+        for i in stride(from: m - 1, through: 0, by: -1) {
+          for j in stride(from: n - 1, through: 0, by: -1) {
+            if midOld[i] == midNew[j] {
+              lcs[i][j] = lcs[i + 1][j + 1] + 1
+            } else {
+              lcs[i][j] = max(lcs[i + 1][j], lcs[i][j + 1])
+            }
+          }
+        }
+      }
+
+      var i = 0
+      var j = 0
+      while i < m && j < n {
+        if midOld[i] == midNew[j] {
+          ops.append(.equal(midOld[i]))
+          i += 1
+          j += 1
+        } else if lcs[i + 1][j] >= lcs[i][j + 1] {
+          ops.append(.delete(midOld[i]))
+          i += 1
+        } else {
+          ops.append(.insert(midNew[j]))
+          j += 1
+        }
+      }
+      while i < m {
+        ops.append(.delete(midOld[i]))
+        i += 1
+      }
+      while j < n {
+        ops.append(.insert(midNew[j]))
+        j += 1
+      }
+    } else {
+      for line in midOld { ops.append(.delete(line)) }
+      for line in midNew { ops.append(.insert(line)) }
+    }
+
+    for i in oldEnd..<oldLines.count { ops.append(.equal(oldLines[i])) }
+
+    var added = 0
+    var removed = 0
+    var changeIndices: [Int] = []
+    for (idx, op) in ops.enumerated() {
+      switch op {
+      case .equal: break
+      case .delete:
+        removed += 1
+        changeIndices.append(idx)
+      case .insert:
+        added += 1
+        changeIndices.append(idx)
+      }
+    }
+
+    guard !changeIndices.isEmpty else {
+      return DiffResult(unified: "", linesAdded: 0, linesRemoved: 0, identical: false)
+    }
+
+    let ctx = max(0, contextLines)
+    var ranges: [(Int, Int)] = []
+    for idx in changeIndices {
+      let lo = max(0, idx - ctx)
+      let hi = min(ops.count - 1, idx + ctx)
+      if let last = ranges.last, lo <= last.1 + 1 {
+        ranges[ranges.count - 1].1 = max(last.1, hi)
+      } else {
+        ranges.append((lo, hi))
+      }
+    }
+
+    var oldLineAt = Array(repeating: 1, count: ops.count + 1)
+    var newLineAt = Array(repeating: 1, count: ops.count + 1)
+    var oLine = 1
+    var nLine = 1
+    for (idx, op) in ops.enumerated() {
+      oldLineAt[idx] = oLine
+      newLineAt[idx] = nLine
+      switch op {
+      case .equal:
+        oLine += 1
+        nLine += 1
+      case .delete:
+        oLine += 1
+      case .insert:
+        nLine += 1
+      }
+    }
+    oldLineAt[ops.count] = oLine
+    newLineAt[ops.count] = nLine
+
+    var out: [String] = []
+    for (lo, hi) in ranges {
+      let oldStart = oldLineAt[lo]
+      let newStart = newLineAt[lo]
+      let oldCount = oldLineAt[hi + 1] - oldStart
+      let newCount = newLineAt[hi + 1] - newStart
+      out.append("@@ -\(oldStart),\(oldCount) +\(newStart),\(newCount) @@")
+      for idx in lo...hi {
+        switch ops[idx] {
+        case .equal(let line): out.append(" " + String(decoding: line, as: UTF8.self))
+        case .delete(let line): out.append("-" + String(decoding: line, as: UTF8.self))
+        case .insert(let line): out.append("+" + String(decoding: line, as: UTF8.self))
+        }
+      }
+    }
+
+    return DiffResult(
+      unified: out.joined(separator: "\n"),
+      linesAdded: added,
+      linesRemoved: removed,
+      identical: false)
+  }
+
+  // MARK: - Internal Search Helpers
+
+  private struct LineMatch {
+    let bytes: [UInt8]
+    let startLine: Int
+    let endLine: Int
+  }
+
+  private struct QueryMatcher {
+    private enum Mode {
+      case exactBytes([UInt8])
+      case asciiCaseInsensitive([UInt8])
+      case unicodeCaseInsensitive(String)
+    }
+
+    private let mode: Mode
+    let margin: Int
+
+    init(query: String, caseSensitive: Bool) {
+      let utf8 = Array(query.utf8)
+      if caseSensitive {
+        mode = .exactBytes(utf8)
+        margin = max(0, utf8.count - 1)
+      } else if utf8.allSatisfy({ $0 < 0x80 }) {
+        mode = .asciiCaseInsensitive(utf8.map(Self.asciiLower))
+        margin = max(0, utf8.count - 1)
+      } else {
+        mode = .unicodeCaseInsensitive(query)
+        margin = max(utf8.count * 3, 16)
+      }
+    }
+
+    func matchRanges(in bytes: [UInt8], lo: Int, hi: Int) -> [Range<Int>] {
+      guard lo < hi else { return [] }
+      switch mode {
+      case .exactBytes(let needle):
+        return findExact(needle: needle, in: bytes, lo: lo, hi: hi)
+      case .asciiCaseInsensitive(let lowerNeedle):
+        return findASCIICaseInsensitive(lowerNeedle: lowerNeedle, in: bytes, lo: lo, hi: hi)
+      case .unicodeCaseInsensitive(let query):
+        let sliceText = String(decoding: bytes[lo..<hi], as: UTF8.self)
+        var results: [Range<Int>] = []
+        var cursor = sliceText.startIndex
+        while cursor < sliceText.endIndex,
+          let range = sliceText.range(
+            of: query, options: [.caseInsensitive], range: cursor..<sliceText.endIndex)
+        {
+          let startOffset = lo + sliceText.utf8.distance(from: sliceText.startIndex, to: range.lowerBound)
+          let endOffset = lo + sliceText.utf8.distance(from: sliceText.startIndex, to: range.upperBound)
+          results.append(startOffset..<endOffset)
+          cursor = range.upperBound
+        }
+        return results
+      }
+    }
+
+    func hasAnyMatch(in bytes: [UInt8], lo: Int, hi: Int) -> Bool {
+      guard lo < hi else { return false }
+      switch mode {
+      case .exactBytes(let needle):
+        let n = needle.count
+        guard n > 0, hi - lo >= n else { return false }
+        let first = needle[0]
+        let limit = hi - n
+        var i = lo
+        while i <= limit {
+          if bytes[i] == first && isScalarBoundary(bytes, i) && isScalarBoundary(bytes, i + n) {
+            var matched = true
+            var k = 1
+            while k < n {
+              if bytes[i + k] != needle[k] {
+                matched = false
+                break
+              }
+              k += 1
+            }
+            if matched { return true }
+          }
+          i += 1
+        }
+        return false
+      case .asciiCaseInsensitive(let lowerNeedle):
+        let n = lowerNeedle.count
+        guard n > 0, hi - lo >= n else { return false }
+        let first = lowerNeedle[0]
+        let limit = hi - n
+        var i = lo
+        while i <= limit {
+          if Self.asciiLower(bytes[i]) == first {
+            var matched = true
+            var k = 1
+            while k < n {
+              if Self.asciiLower(bytes[i + k]) != lowerNeedle[k] {
+                matched = false
+                break
+              }
+              k += 1
+            }
+            if matched { return true }
+          }
+          i += 1
+        }
+        return false
+      case .unicodeCaseInsensitive(let query):
+        let sliceText = String(decoding: bytes[lo..<hi], as: UTF8.self)
+        return sliceText.range(of: query, options: [.caseInsensitive]) != nil
+      }
+    }
+
+    func allLineMatches(in bytes: [UInt8]) -> [LineMatch] {
+      let ranges = matchRanges(in: bytes, lo: 0, hi: bytes.count)
+      guard !ranges.isEmpty else { return [] }
+      return extractLineMatches(in: bytes, ranges: ranges)
+    }
+
+    private func findExact(needle: [UInt8], in bytes: [UInt8], lo: Int, hi: Int) -> [Range<Int>] {
+      let n = needle.count
+      guard n > 0, hi - lo >= n else { return [] }
+      let first = needle[0]
+      let limit = hi - n
+      var results: [Range<Int>] = []
+      var i = lo
+      while i <= limit {
+        if bytes[i] == first && isScalarBoundary(bytes, i) && isScalarBoundary(bytes, i + n) {
+          var matched = true
+          var k = 1
+          while k < n {
+            if bytes[i + k] != needle[k] {
+              matched = false
+              break
+            }
+            k += 1
+          }
+          if matched {
+            results.append(i..<(i + n))
+            i += n
+            continue
+          }
+        }
+        i += 1
+      }
+      return results
+    }
+
+    private func findASCIICaseInsensitive(
+      lowerNeedle: [UInt8], in bytes: [UInt8], lo: Int, hi: Int
+    ) -> [Range<Int>] {
+      let n = lowerNeedle.count
+      guard n > 0, hi - lo >= n else { return [] }
+      let first = lowerNeedle[0]
+      let limit = hi - n
+      var results: [Range<Int>] = []
+      var i = lo
+      while i <= limit {
+        if Self.asciiLower(bytes[i]) == first {
+          var matched = true
+          var k = 1
+          while k < n {
+            if Self.asciiLower(bytes[i + k]) != lowerNeedle[k] {
+              matched = false
+              break
+            }
+            k += 1
+          }
+          if matched {
+            results.append(i..<(i + n))
+            i += n
+            continue
+          }
+        }
+        i += 1
+      }
+      return results
+    }
+
+    private static func asciiLower(_ byte: UInt8) -> UInt8 {
+      (byte >= 65 && byte <= 90) ? (byte + 32) : byte
+    }
+
+    private func isScalarBoundary(_ bytes: [UInt8], _ index: Int) -> Bool {
+      index == bytes.count || (bytes[index] & 0xC0) != 0x80
+    }
+  }
+
+  private static func splitLineBytes(_ text: String) -> [[UInt8]] {
+    guard !text.isEmpty else { return [] }
+    return text.utf8
+      .split(separator: 0x0A, omittingEmptySubsequences: false)
+      .map(Array.init)
+  }
+
+  private static func scalarFloor(_ bytes: [UInt8], _ index: Int) -> Int {
+    var i = max(0, min(index, bytes.count))
+    while i > 0 && i < bytes.count && (bytes[i] & 0xC0) == 0x80 {
+      i -= 1
+    }
+    return i
+  }
+
+  private static func scalarCeil(_ bytes: [UInt8], _ index: Int) -> Int {
+    var i = max(0, min(index, bytes.count))
+    while i < bytes.count && (bytes[i] & 0xC0) == 0x80 {
+      i += 1
+    }
+    return i
+  }
+
+  private static func rangeOverlaps(_ lhs: Range<Int>, _ rhs: Range<Int>) -> Bool {
+    lhs.lowerBound < rhs.upperBound && rhs.lowerBound < lhs.upperBound
+  }
+
+  private static func hasMatchOnSameLineOutside(
+    matcher: QueryMatcher, in bytes: [UInt8], excludeStart: Int, excludeEnd: Int
+  ) -> Bool {
+    // Probe a small local window on both sides of the edit first to avoid scanning long lines.
+    let probeBytes = max(64, matcher.margin + 16)
+    var leftLo = excludeStart
+    let leftStop = max(0, excludeStart - probeBytes)
+    while leftLo > leftStop && bytes[leftLo - 1] != 0x0A {
+      leftLo -= 1
+    }
+    leftLo = scalarCeil(bytes, leftLo)
+    if leftLo < excludeStart && matcher.hasAnyMatch(in: bytes, lo: leftLo, hi: excludeStart) {
+      return true
+    }
+
+    var rightHi = excludeEnd
+    let rightStop = min(bytes.count, excludeEnd + probeBytes)
+    while rightHi < rightStop && bytes[rightHi] != 0x0A {
+      rightHi += 1
+    }
+    rightHi = scalarFloor(bytes, rightHi)
+    if excludeEnd < rightHi && matcher.hasAnyMatch(in: bytes, lo: excludeEnd, hi: rightHi) {
+      return true
+    }
+
+    // Fall back to the full enclosing line if not found nearby.
+    let span = enclosingLineSpan(in: bytes, at: excludeStart)
+    if span.lowerBound < leftLo
+      && matcher.hasAnyMatch(in: bytes, lo: span.lowerBound, hi: excludeStart)
+    {
+      return true
+    }
+    if rightHi < span.upperBound
+      && matcher.hasAnyMatch(in: bytes, lo: excludeEnd, hi: span.upperBound)
+    {
+      return true
+    }
+    return false
+  }
+
+  private static func enclosingLineSpan(in bytes: [UInt8], at offset: Int) -> Range<Int> {
+    enclosingLinesSpan(in: bytes, start: offset, end: offset)
+  }
+
+  private static func enclosingLinesSpan(
+    in bytes: [UInt8], start: Int, end: Int
+  ) -> Range<Int> {
+    var lo = max(0, min(start, bytes.count))
+    while lo > 0 && bytes[lo - 1] != 0x0A {
+      lo -= 1
+    }
+    var hi = max(lo, min(end, bytes.count))
+    while hi < bytes.count && bytes[hi] != 0x0A {
+      hi += 1
+    }
+    return lo..<hi
+  }
+
+  private static func extractLineMatches(in bytes: [UInt8], ranges: [Range<Int>]) -> [LineMatch] {
+    var seenSpans: Set<Range<Int>> = []
+    var results: [LineMatch] = []
+    var lastSpan: Range<Int>?
+    for range in ranges {
+      if let lastSpan, range.lowerBound >= lastSpan.lowerBound && range.upperBound <= lastSpan.upperBound {
+        continue
+      }
+      var lineLo = range.lowerBound
+      while lineLo > 0 && bytes[lineLo - 1] != 0x0A {
+        lineLo -= 1
+      }
+      var lineHi = range.upperBound
+      while lineHi < bytes.count && bytes[lineHi] != 0x0A {
+        lineHi += 1
+      }
+      let span = lineLo..<lineHi
+      lastSpan = span
+      guard seenSpans.insert(span).inserted else { continue }
+      let startLine = 1 + countNewlines(in: bytes, from: 0, to: lineLo)
+      let endLine = startLine + countNewlines(in: bytes, from: lineLo, to: lineHi)
+      results.append(
+        LineMatch(
+          bytes: Array(bytes[lineLo..<lineHi]),
+          startLine: startLine,
+          endLine: endLine))
+    }
+    return results
+  }
+
+  private static func countNewlines(in bytes: [UInt8], from lo: Int, to hi: Int) -> Int {
+    var count = 0
+    var i = lo
+    while i < hi {
+      if bytes[i] == 0x0A { count += 1 }
+      i += 1
+    }
+    return count
   }
 }

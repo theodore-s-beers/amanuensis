@@ -1,0 +1,1021 @@
+import Foundation
+import Testing
+
+@testable import AmanuensisCore
+
+struct AgentToolsTests {
+  private func decodeJSON(_ text: String) throws -> [String: JSONValue] {
+    guard case .object(let dict) = try JSONDecoder().decode(JSONValue.self, from: Data(text.utf8))
+    else {
+      Issue.record("Expected JSON object, got: \(text)")
+      return [:]
+    }
+    return dict
+  }
+
+  @Test func testHistorySearchTracksDeletionsBranchesAndMultilineMatches() throws {
+    var book = Notebook()
+    let root = book.head
+
+    try book.commit(
+      [.between("", "Intro line\nSecret dragon paragraph\nSecond dragon line\nClosing")],
+      base: root, origin: .writer)
+    let withDragon = book.head
+
+    // Edit an unrelated line — should not create duplicate dragon transitions.
+    try book.commit(
+      [.between(book.text, "Intro line (edited)\nSecret dragon paragraph\nSecond dragon line\nClosing")],
+      base: withDragon, origin: .writer)
+    let afterUnrelated = book.head
+
+    // Delete the dragon lines.
+    try book.commit(
+      [.between(book.text, "Intro line (edited)\nClosing")],
+      base: afterUnrelated, origin: .writer)
+    let afterDelete = book.head
+
+    // Create an abandoned branch from root with another dragon mention.
+    try book.checkout(root)
+    try book.commit([.between("", "Abandoned dragon note")], base: root, origin: .writer)
+    let abandoned = book.head
+    try book.checkout(afterDelete)
+
+    let matches = try HistorySearch.search(query: "dragon", in: book).matches
+    let mainLine = try #require(matches.first { $0.text == "Secret dragon paragraph" })
+    #expect(mainLine.firstRevisionID == withDragon)
+    #expect(mainLine.lastPresentRevisionID == afterUnrelated)
+    #expect(mainLine.startLine == 2)
+    #expect(mainLine.endLine == 2)
+    #expect(mainLine.deletedInRevisionID == afterDelete)
+    #expect(!mainLine.inCurrentDocument)
+    #expect(mainLine.onCurrentBranch)
+
+    let branchLine = try #require(matches.first { $0.text == "Abandoned dragon note" })
+    #expect(branchLine.firstRevisionID == abandoned)
+    #expect(branchLine.lastPresentRevisionID == abandoned)
+    #expect(branchLine.deletedInRevisionID == nil)
+    #expect(!branchLine.inCurrentDocument)
+    #expect(!branchLine.onCurrentBranch)
+
+    // Multi-line query matches the full deleted block.
+    let multiMatches = try HistorySearch.search(
+      query: "dragon paragraph\nSecond dragon", in: book
+    ).matches
+    let multi = try #require(multiMatches.first)
+    #expect(multi.text == "Secret dragon paragraph\nSecond dragon line")
+    #expect(multi.startLine == 2)
+    #expect(multi.endLine == 3)
+    #expect(multi.deletedInRevisionID == afterDelete)
+
+    // Case-sensitive search filters mismatches.
+    let caseSensitive = try HistorySearch.search(
+      query: "DRAGON", in: book, caseSensitive: true
+    ).matches
+    #expect(caseSensitive.isEmpty)
+  }
+
+  @Test func testHistorySearchEndOfDocumentEditsAndGrowingLine() throws {
+    // Regression: editing at end of nonempty document ("a" -> "ab" -> "a") must not crash.
+    var shortBook = Notebook()
+    try shortBook.commit([.between("", "a")], base: shortBook.head, origin: .writer)
+    try shortBook.commit([.between("a", "ab")], base: shortBook.head, origin: .writer)
+    try shortBook.commit([.between("ab", "a")], base: shortBook.head, origin: .writer)
+    #expect(try HistorySearch.search(query: "unrelated", in: shortBook).matches.isEmpty)
+    #expect(try !HistorySearch.search(query: "a", in: shortBook).matches.isEmpty)
+
+    // Regression: 60 edits on another matching line must not bury an earlier deleted passage.
+    var book = Notebook()
+    try book.commit([.between("", "Old cedar grove\nCurrent cedar")], base: book.head, origin: .writer)
+    try book.commit([.between(book.text, "Current cedar")], base: book.head, origin: .writer)
+    for i in 1...60 {
+      try book.commit(
+        [.between(book.text, book.text + " \(i)")], base: book.head, origin: .writer)
+    }
+
+    let result = try HistorySearch.search(query: "cedar", in: book, limit: 20, offset: 0)
+    #expect(result.matches.contains { $0.text == "Old cedar grove" && !$0.inCurrentDocument })
+    #expect(result.matches.contains { $0.text == book.text && $0.inCurrentDocument })
+    // Growing a single line without recreating "cedar" should stay compact (not 60+ entries).
+    #expect(result.totalCount <= 5)
+
+    // Verify pagination works cleanly.
+    let page1 = try HistorySearch.search(query: "cedar", in: book, limit: 1, offset: 0)
+    let page2 = try HistorySearch.search(query: "cedar", in: book, limit: 1, offset: 1)
+    #expect(page1.matches.count == 1)
+    #expect(page1.hasMore)
+    #expect(page2.matches.count == 1)
+    #expect(page1.matches[0].text != page2.matches[0].text)
+  }
+
+  @Test func testUnicodeNormalizationAndCRLFInDiffSearchAndTools() throws {
+    // Regression: NFC vs NFD differences must appear in diff and search_history.
+    var normBook = Notebook()
+    let nfc = "Caf\u{00E9}"
+    let nfd = "Cafe\u{0301}"
+    try normBook.commit([.between("", nfc)], base: normBook.head, origin: .writer)
+    let nfcRev = normBook.head
+    try normBook.commit([.between(nfc, nfd)], base: nfcRev, origin: .writer)
+
+    let normDiff = HistorySearch.diff(from: nfc, to: nfd)
+    #expect(!normDiff.identical)
+    #expect(normDiff.linesAdded == 1)
+    #expect(normDiff.linesRemoved == 1)
+    #expect(!normDiff.unified.isEmpty)
+
+    let normSearch = try HistorySearch.search(query: "caf\u{00E9}", in: normBook).matches
+    let nfcMatch = try #require(normSearch.first { Array($0.text.utf8) == Array(nfc.utf8) })
+    let nfdMatch = try #require(normSearch.first { Array($0.text.utf8) == Array(nfd.utf8) })
+    #expect(!nfcMatch.inCurrentDocument)
+    #expect(nfdMatch.inCurrentDocument)
+
+    // Regression: CRLF documents split into distinct lines everywhere.
+    var crlfBook = Notebook()
+    try crlfBook.commit(
+      [.between("", "first\r\nsecond\r\nthird")], base: crlfBook.head, origin: .writer)
+    let rev1 = crlfBook.head
+    try crlfBook.commit(
+      [.between(crlfBook.text, "first\r\nSECOND\r\nthird")], base: rev1, origin: .writer)
+
+    var runner = AgentToolRunner(book: crlfBook, selection: NSRange(location: 0, length: 0))
+    let line2 = try decodeJSON(
+      runner.execute(name: "get_document", argumentsJSON: "{\"start_line\":2,\"end_line\":2}"))
+    #expect(line2["line_count"] == .int(3))
+    #expect(line2["text"] == .string("SECOND\r"))
+
+    let crlfSearch = try HistorySearch.search(query: "second", in: crlfBook).matches
+    let oldLine2 = try #require(crlfSearch.first { $0.text == "second\r" })
+    #expect(oldLine2.startLine == 2)
+    #expect(oldLine2.endLine == 2)
+    #expect(!oldLine2.inCurrentDocument)
+
+    // Deterministic partial recovery via source copies exact bytes (including \r) without model transcription.
+    let staged = try decodeJSON(
+      runner.execute(
+        name: "propose_edits",
+        argumentsJSON: """
+          {
+            "edits": [{
+              "old_text": "SECOND\\r",
+              "source": {
+                "revision_id": "\(rev1.uuidString)",
+                "start_line": 2,
+                "end_line": 2
+              }
+            }]
+          }
+          """))
+    #expect(staged["status"] == .string("staged"))
+    let proposal = try #require(runner.stagedProposal)
+    var applied = crlfBook
+    try applied.commit(proposal.edits, base: proposal.base, origin: .assistant)
+    #expect(Array(applied.text.utf8) == Array("first\r\nsecond\r\nthird".utf8))
+  }
+
+  @Test func testUnifiedDiffFormatting() {
+    let old = "one\ntwo\nthree\nfour\nfive"
+    let new = "one\nTWO\nthree\nfour\nfive\nsix"
+    let diff = HistorySearch.diff(from: old, to: new, contextLines: 1)
+    #expect(!diff.identical)
+    #expect(diff.linesAdded == 2)
+    #expect(diff.linesRemoved == 1)
+    #expect(diff.unified.contains("-two"))
+    #expect(diff.unified.contains("+TWO"))
+    #expect(diff.unified.contains("+six"))
+
+    let same = HistorySearch.diff(from: old, to: old)
+    #expect(same.identical)
+    #expect(same.unified.isEmpty)
+  }
+
+  @Test func testInspectionToolsAndUnicodeSelection() throws {
+    var book = Notebook()
+    let root = book.head
+    try book.commit([.between("", "First draft\nOld line")], base: root, origin: .writer)
+    let rev1 = book.head
+    try book.commit([.between(book.text, "First 👩🏽‍💻 draft\nNew line")], base: rev1, origin: .writer)
+    let rev2 = book.head
+    try book.checkout(root)
+    try book.commit([.between("", "Side branch")], base: root, origin: .writer)
+    try book.checkout(rev2)
+
+    // Select "draft" using UTF-16 NSRange (note emoji is 7 UTF-16 code units, 17 UTF-8 bytes).
+    let nsRange = (book.text as NSString).range(of: "draft")
+    var runner = AgentToolRunner(book: book, selection: nsRange)
+
+    let sel = try decodeJSON(runner.execute(name: "get_selection", argumentsJSON: "null"))
+    #expect(sel["text"] == .string("draft"))
+    #expect(sel["is_empty"] == .bool(false))
+    let expectedStart = "First 👩🏽‍💻 ".utf8.count
+    #expect(sel["utf8_start"] == .int(expectedStart))
+    #expect(sel["utf8_end"] == .int(expectedStart + "draft".utf8.count))
+
+    let docSlice = try decodeJSON(
+      runner.execute(name: "get_document", argumentsJSON: "{\"start_line\":2,\"end_line\":2}"))
+    #expect(docSlice["text"] == .string("New line"))
+    #expect(docSlice["line_count"] == .int(2))
+    #expect(docSlice["sliced"] == .bool(true))
+
+    let allRevs = try decodeJSON(runner.execute(name: "list_revisions", argumentsJSON: "{}"))
+    #expect(allRevs["total_revisions"] == .int(4))
+
+    let branchOnly = try decodeJSON(
+      runner.execute(
+        name: "list_revisions",
+        argumentsJSON: "{\"include_abandoned_branches\":false}"))
+    #expect(branchOnly["total_revisions"] == .int(3))
+
+    let hist = try decodeJSON(
+      runner.execute(
+        name: "get_revision",
+        argumentsJSON: "{\"revision_id\":\"\(rev1.uuidString)\"}"))
+    #expect(hist["text"] == .string("First draft\nOld line"))
+
+    let diff = try decodeJSON(
+      runner.execute(
+        name: "diff_revisions",
+        argumentsJSON: "{\"from_revision_id\":\"\(rev1.uuidString)\"}"))
+    #expect(diff["identical"] == .bool(false))
+    if case .string(let unified) = diff["unified_diff"] {
+      #expect(unified.contains("-Old line"))
+      #expect(unified.contains("+New line"))
+    } else {
+      Issue.record("Missing unified_diff")
+    }
+  }
+
+  @Test func testProposeEditsValidationMultiEditAndRestore() throws {
+    var book = Notebook()
+    let root = book.head
+    try book.commit([.between("", "Original paragraph")], base: root, origin: .writer)
+    let earlier = book.head
+    try book.commit(
+      [.between(book.text, "alpha beta alpha\ncafé e\u{301}")],
+      base: earlier, origin: .writer)
+
+    let betaRange = (book.text as NSString).range(of: "beta")
+    var runner = AgentToolRunner(book: book, selection: betaRange)
+
+    // Ambiguous old_text without occurrence fails cleanly.
+    let ambiguous = try decodeJSON(
+      runner.execute(
+        name: "propose_edits",
+        argumentsJSON: "{\"edits\":[{\"old_text\":\"alpha\",\"new_text\":\"ALPHA\"}]}"))
+    #expect(ambiguous["error"] != nil)
+    #expect(runner.stagedProposal == nil)
+
+    // Stale base_revision_id fails cleanly.
+    let stale = try decodeJSON(
+      runner.execute(
+        name: "propose_edits",
+        argumentsJSON:
+          "{\"base_revision_id\":\"\(earlier.uuidString)\",\"edits\":[{\"old_text\":\"beta\",\"new_text\":\"BETA\"}]}"
+      ))
+    #expect(stale["error"] != nil)
+
+    // Literal UTF-8 matching distinguishes NFC "é" from NFD "e\u{301}".
+    let multiEdit = try decodeJSON(
+      runner.execute(
+        name: "propose_edits",
+        argumentsJSON: """
+          {
+            "edits": [
+              {"old_text": "alpha", "new_text": "ALPHA", "occurrence": 2},
+              {"old_text": "café", "new_text": "tea"},
+              {"old_text": "", "new_text": " [inserted]", "insert_at": "after_selection"}
+            ]
+          }
+          """))
+    #expect(multiEdit["status"] == .string("staged"))
+    #expect(multiEdit["edit_count"] == .int(3))
+    let proposal = try #require(runner.stagedProposal)
+    #expect(proposal.base == book.head)
+    #expect(proposal.edits.count == 3)
+
+    var applied = book
+    try applied.commit(proposal.edits, base: proposal.base, origin: .assistant)
+    #expect(applied.text == "alpha beta [inserted] ALPHA\ntea e\u{301}")
+
+    // Second proposal without replace_existing is rejected instead of silently overwriting.
+    let conflict = try decodeJSON(
+      runner.execute(
+        name: "propose_edits",
+        argumentsJSON: "{\"edits\":[{\"old_text\":\"beta\",\"new_text\":\"BETA\"}]}"))
+    #expect(conflict["error"] != nil)
+    #expect(runner.stagedProposal?.edits.count == 3)
+
+    // Restore proposal with replace_existing: true explicitly replaces the earlier proposal.
+    let restored = try decodeJSON(
+      runner.execute(
+        name: "propose_restore_revision",
+        argumentsJSON: "{\"revision_id\":\"\(earlier.uuidString)\",\"replace_existing\":true}"))
+    #expect(restored["status"] == .string("staged"))
+    #expect(restored["replaced_previous_proposal"] == .bool(true))
+    let restoreProposal = try #require(runner.stagedProposal)
+    var restoredBook = book
+    try restoredBook.commit(restoreProposal.edits, base: restoreProposal.base, origin: .assistant)
+    #expect(restoredBook.text == "Original paragraph")
+
+    // Source recovery via exact UTF-8 byte range.
+    let byteStart = "Original ".utf8.count
+    let byteEnd = "Original paragraph".utf8.count
+    let byteRestore = try decodeJSON(
+      runner.execute(
+        name: "propose_edits",
+        argumentsJSON: """
+          {
+            "replace_existing": true,
+            "edits": [{
+              "old_text": "beta",
+              "source": {
+                "revision_id": "\(earlier.uuidString)",
+                "utf8_start": \(byteStart),
+                "utf8_end": \(byteEnd)
+              }
+            }]
+          }
+          """))
+    #expect(byteRestore["status"] == .string("staged"))
+    var byteApplied = book
+    let byteProp = try #require(runner.stagedProposal)
+    try byteApplied.commit(byteProp.edits, base: byteProp.base, origin: .assistant)
+    #expect(byteApplied.text == "alpha paragraph alpha\ncafé e\u{301}")
+
+    // Strict source line validation: out-of-bounds and empty revisions must error instead of clamping.
+    let outOfRange = try decodeJSON(
+      runner.execute(
+        name: "propose_edits",
+        argumentsJSON: """
+          {
+            "replace_existing": true,
+            "edits": [{
+              "old_text": "beta",
+              "source": {
+                "revision_id": "\(earlier.uuidString)",
+                "start_line": 1,
+                "end_line": 5
+              }
+            }]
+          }
+          """))
+    #expect(outOfRange["error"] != nil)
+
+    let emptySource = try decodeJSON(
+      runner.execute(
+        name: "propose_edits",
+        argumentsJSON: """
+          {
+            "replace_existing": true,
+            "edits": [{
+              "old_text": "beta",
+              "source": {
+                "revision_id": "\(root.uuidString)",
+                "start_line": 1,
+                "end_line": 2
+              }
+            }]
+          }
+          """))
+    #expect(emptySource["error"] != nil)
+
+    // Overlapping matches (e.g. "ana" in "banana") must be treated as ambiguous.
+    var overlapBook = Notebook()
+    try overlapBook.commit([.between("", "banana")], base: overlapBook.head, origin: .writer)
+    var overlapRunner = AgentToolRunner(book: overlapBook, selection: NSRange(location: 0, length: 0))
+    let overlapErr = try decodeJSON(
+      overlapRunner.execute(
+        name: "propose_edits",
+        argumentsJSON: "{\"edits\":[{\"old_text\":\"ana\",\"new_text\":\"X\"}]}"))
+    #expect(overlapErr["error"] != nil)
+    let overlapSecond = try decodeJSON(
+      overlapRunner.execute(
+        name: "propose_edits",
+        argumentsJSON: "{\"edits\":[{\"old_text\":\"ana\",\"new_text\":\"X\",\"occurrence\":2}]}"))
+    #expect(overlapSecond["status"] == .string("staged"))
+    let overlapProp = try #require(overlapRunner.stagedProposal)
+    try overlapBook.commit(overlapProp.edits, base: overlapProp.base, origin: .assistant)
+    #expect(overlapBook.text == "banX")
+  }
+
+  @Test func testMultiEditSearchLineAccuracyAndRepeatedCharMemoryBound() throws {
+    // Exact reproduction: multi-edit transaction shifts line numbers and replaces "cedar".
+    var book = Notebook()
+    try book.commit(
+      [.between("", "intro\ncedar\nother")], base: book.head, origin: .writer)
+    let parentRev = book.head
+    try book.commit(
+      [
+        Edit(offset: 0, removed: "", inserted: "title\n"),
+        Edit(offset: "title\nintro\n".utf8.count, removed: "cedar", inserted: "birch"),
+      ],
+      base: parentRev, origin: .assistant)
+
+    let cedarMatches = try HistorySearch.search(query: "cedar", in: book).matches
+    let cedar = try #require(cedarMatches.first { $0.text == "cedar" })
+    #expect(cedar.lastPresentRevisionID == parentRev)
+    #expect(cedar.startLine == 2)
+    #expect(cedar.endLine == 2)
+
+    var runner = AgentToolRunner(book: book, selection: NSRange(location: 0, length: 0))
+    let staged = try decodeJSON(
+      runner.execute(
+        name: "propose_edits",
+        argumentsJSON: """
+          {
+            "edits": [{
+              "old_text": "birch",
+              "source": {
+                "revision_id": "\(cedar.lastPresentRevisionID.uuidString)",
+                "start_line": \(cedar.startLine),
+                "end_line": \(cedar.endLine)
+              }
+            }]
+          }
+          """))
+    #expect(staged["status"] == .string("staged"))
+    let proposal = try #require(runner.stagedProposal)
+    var recovered = book
+    try recovered.commit(proposal.edits, base: proposal.base, origin: .assistant)
+    #expect(recovered.text == "title\nintro\ncedar\nother")
+
+    // Randomized multi-edit property test: every match reproduces byte-for-byte from its reported revision + line range.
+    struct LCG {
+      var state: UInt64 = 0xC0FFEE_12345678
+      mutating func next(_ bound: Int) -> Int {
+        state = state &* 6364136223846793005 &+ 1442695040888963407
+        return Int((state >> 33) % UInt64(bound))
+      }
+    }
+    var rng = LCG()
+    let vocab = ["cedar", "birch", "pine", "oak", "moss", "cedar grove", "old cedar"]
+
+    for editsPerTxn in [1, 2, 3] {
+      var propBook = Notebook()
+      for _ in 0..<40 {
+        if propBook.revisions.count > 3 && rng.next(5) == 0 {
+          let target = propBook.revisions[rng.next(propBook.revisions.count)].id
+          try propBook.checkout(target)
+        }
+        var working = propBook.text
+        var edits: [Edit] = []
+        for _ in 0..<editsPerTxn {
+          var lines = HistorySearch.splitLines(working)
+          let action = rng.next(3)
+          if lines.isEmpty || action == 0 {
+            let word = vocab[rng.next(vocab.count)]
+            let pos = rng.next(lines.count + 1)
+            lines.insert(word, at: pos)
+          } else if action == 1 {
+            let pos = rng.next(lines.count)
+            lines.remove(at: pos)
+          } else {
+            let pos = rng.next(lines.count)
+            lines[pos] = vocab[rng.next(vocab.count)]
+          }
+          let nextText = lines.joined(separator: "\n")
+          let edit = Edit.between(working, nextText)
+          if edit.removed != edit.inserted {
+            edits.append(edit)
+            working = nextText
+          }
+        }
+        if !edits.isEmpty {
+          try propBook.commit(edits, base: propBook.head, origin: .assistant)
+        }
+      }
+
+      let found = try HistorySearch.search(query: "cedar", in: propBook, limit: 50).matches
+      for match in found {
+        let revText = try propBook.content(at: match.lastPresentRevisionID)
+        let revLines = HistorySearch.splitLines(revText)
+        #expect(match.startLine >= 1 && match.endLine <= revLines.count)
+        let extracted = revLines[(match.startLine - 1)..<match.endLine].joined(separator: "\n")
+        #expect(Array(extracted.utf8) == Array(match.text.utf8))
+      }
+    }
+
+    // Searching for the repeatedly inserted character itself must not create O(N) entries.
+    var repeatedBook = Notebook()
+    for _ in 0..<200 {
+      try repeatedBook.commit(
+        [Edit(offset: repeatedBook.text.utf8.count, removed: "", inserted: "x")],
+        base: repeatedBook.head, origin: .writer)
+    }
+    let repeatedResult = try HistorySearch.search(query: "x", in: repeatedBook, limit: 10)
+    #expect(repeatedResult.totalCount <= 3)
+    #expect(repeatedResult.matches.contains { $0.text == repeatedBook.text && $0.inCurrentDocument })
+  }
+
+  @Test func testSearchOverflowPaginationConsistencyAndBackspaceContext() throws {
+    // 1. Typing a full sentence char-by-char and backspacing char-by-char preserves full sentence.
+    var typedBook = Notebook()
+    let sentence = "The cedar grove was our sanctuary."
+    for scalar in sentence.unicodeScalars {
+      try typedBook.commit(
+        [Edit(offset: typedBook.text.utf8.count, removed: "", inserted: String(scalar))],
+        base: typedBook.head, origin: .writer)
+    }
+    let fullSentenceRev = typedBook.head
+    while !typedBook.text.isEmpty {
+      let lastScalar = typedBook.text.unicodeScalars.last!
+      let removed = String(lastScalar)
+      try typedBook.commit(
+        [
+          Edit(
+            offset: typedBook.text.utf8.count - removed.utf8.count,
+            removed: removed, inserted: "")
+        ],
+        base: typedBook.head, origin: .writer)
+    }
+
+    let backspaceSearch = try HistorySearch.search(query: "cedar", in: typedBook)
+    let fullMatch = try #require(backspaceSearch.matches.first)
+    #expect(fullMatch.text == sentence)
+    #expect(fullMatch.lastPresentRevisionID == fullSentenceRev)
+    #expect(fullMatch.startLine == 1)
+    #expect(fullMatch.endLine == 1)
+    #expect(fullMatch.deletedInRevisionID != nil)
+    #expect(!fullMatch.inCurrentDocument)
+
+    // 1b. Backspacing across a newline still captures the full prior line.
+    var multiLineTyped = Notebook()
+    let multiDoc = "The cedar grove was our sanctuary.\nA final line."
+    for scalar in multiDoc.unicodeScalars {
+      try multiLineTyped.commit(
+        [Edit(offset: multiLineTyped.text.utf8.count, removed: "", inserted: String(scalar))],
+        base: multiLineTyped.head, origin: .writer)
+    }
+    while !multiLineTyped.text.isEmpty {
+      let last = String(multiLineTyped.text.unicodeScalars.last!)
+      try multiLineTyped.commit(
+        [
+          Edit(
+            offset: multiLineTyped.text.utf8.count - last.utf8.count,
+            removed: last, inserted: "")
+        ],
+        base: multiLineTyped.head, origin: .writer)
+    }
+    let multiLineRes = try HistorySearch.search(query: "cedar", in: multiLineTyped)
+    let topMulti = try #require(multiLineRes.matches.first)
+    #expect(topMulti.text == "The cedar grove was our sanctuary.")
+    #expect(topMulti.deletedInRevisionID != nil)
+    #expect(topMulti.startLine == 1 && topMulti.endLine == 1)
+
+    // 1c. Case-insensitive non-ASCII ("café") backspacing captures the full sentence.
+    var cafeBook = Notebook()
+    let cafeSentence = "The café on Main."
+    for scalar in cafeSentence.unicodeScalars {
+      try cafeBook.commit(
+        [Edit(offset: cafeBook.text.utf8.count, removed: "", inserted: String(scalar))],
+        base: cafeBook.head, origin: .writer)
+    }
+    let cafeFullRev = cafeBook.head
+    while !cafeBook.text.isEmpty {
+      let last = String(cafeBook.text.unicodeScalars.last!)
+      try cafeBook.commit(
+        [
+          Edit(
+            offset: cafeBook.text.utf8.count - last.utf8.count,
+            removed: last, inserted: "")
+        ],
+        base: cafeBook.head, origin: .writer)
+    }
+    let cafeRes = try HistorySearch.search(query: "café", in: cafeBook, caseSensitive: false)
+    let topCafe = try #require(cafeRes.matches.first)
+    #expect(topCafe.text == cafeSentence)
+    #expect(topCafe.lastPresentRevisionID == cafeFullRev)
+    #expect(topCafe.deletedInRevisionID != nil)
+
+    // 1d. 25 typed-and-erased sentences rank all 25 complete sentences ahead of fragments.
+    var twentyFiveBook = Notebook()
+    var expectedFullSentences: Set<String> = []
+    for i in 1...25 {
+      let text = "The cedar grove number \(i) was our sanctuary."
+      expectedFullSentences.insert(text)
+      for scalar in text.unicodeScalars {
+        try twentyFiveBook.commit(
+          [Edit(offset: twentyFiveBook.text.utf8.count, removed: "", inserted: String(scalar))],
+          base: twentyFiveBook.head, origin: .writer)
+      }
+      while !twentyFiveBook.text.isEmpty {
+        let last = String(twentyFiveBook.text.unicodeScalars.last!)
+        try twentyFiveBook.commit(
+          [
+            Edit(
+              offset: twentyFiveBook.text.utf8.count - last.utf8.count,
+              removed: last, inserted: "")
+          ],
+          base: twentyFiveBook.head, origin: .writer)
+      }
+    }
+    let pageOne = try HistorySearch.search(query: "cedar", in: twentyFiveBook, limit: 20, offset: 0)
+    #expect(pageOne.matches.count == 20)
+    for match in pageOne.matches {
+      #expect(expectedFullSentences.contains(match.text))
+      #expect(match.deletedInRevisionID != nil)
+      let revLines = HistorySearch.splitLines(
+        try twentyFiveBook.content(at: match.lastPresentRevisionID))
+      #expect(revLines[(match.startLine - 1)..<match.endLine].joined(separator: "\n") == match.text)
+    }
+    let allTwentyFive = try HistorySearch.search(
+      query: "cedar", in: twentyFiveBook, limit: 25, offset: 0)
+    #expect(Set(allTwentyFive.matches.map(\.text)) == expectedFullSentences)
+    #expect(allTwentyFive.matches.allSatisfy { $0.deletedInRevisionID != nil })
+
+    // 1e. Replacement followed by deletion preserves the most recent deleted wording.
+    var replaceDeleteBook = Notebook()
+    try replaceDeleteBook.commit(
+      [.between("", "A cedar stood here.")], base: replaceDeleteBook.head, origin: .writer)
+    try replaceDeleteBook.commit(
+      [.between(replaceDeleteBook.text, "One cedar stood here.")],
+      base: replaceDeleteBook.head, origin: .writer)
+    let latestWordedRev = replaceDeleteBook.head
+    try replaceDeleteBook.commit(
+      [.between(replaceDeleteBook.text, "")], base: latestWordedRev, origin: .writer)
+    let rdDeleteRev = replaceDeleteBook.head
+    let rdMatches = try HistorySearch.search(query: "cedar", in: replaceDeleteBook).matches
+    let topRD = try #require(rdMatches.first)
+    #expect(topRD.text == "One cedar stood here.")
+    #expect(topRD.lastPresentRevisionID == latestWordedRev)
+    #expect(topRD.deletedInRevisionID == rdDeleteRev)
+
+    // 1f. Backspacing a line with repeated occurrences keeps the full sentence ranked #1.
+    var repeatedOccBook = Notebook()
+    let repeatedOccSentence = "The cedar grove in Cedar Rapids."
+    for scalar in repeatedOccSentence.unicodeScalars {
+      try repeatedOccBook.commit(
+        [Edit(offset: repeatedOccBook.text.utf8.count, removed: "", inserted: String(scalar))],
+        base: repeatedOccBook.head, origin: .writer)
+    }
+    let repeatedFullRev = repeatedOccBook.head
+    while !repeatedOccBook.text.isEmpty {
+      let last = String(repeatedOccBook.text.unicodeScalars.last!)
+      try repeatedOccBook.commit(
+        [
+          Edit(
+            offset: repeatedOccBook.text.utf8.count - last.utf8.count,
+            removed: last, inserted: "")
+        ],
+        base: repeatedOccBook.head, origin: .writer)
+    }
+    let repeatedOccRes = try HistorySearch.search(
+      query: "cedar", in: repeatedOccBook, caseSensitive: false)
+    let topRepeatedOcc = try #require(repeatedOccRes.matches.first)
+    #expect(topRepeatedOcc.text == repeatedOccSentence)
+    #expect(topRepeatedOcc.lastPresentRevisionID == repeatedFullRev)
+    #expect(topRepeatedOcc.deletedInRevisionID != nil)
+
+    // 1g. Replacing part of a typed sentence preserves the original complete sentence.
+    var partialReplaceBook = Notebook()
+    let originalSentence = "The cedar grove was our sanctuary."
+    for scalar in originalSentence.unicodeScalars {
+      try partialReplaceBook.commit(
+        [Edit(offset: partialReplaceBook.text.utf8.count, removed: "", inserted: String(scalar))],
+        base: partialReplaceBook.head, origin: .writer)
+    }
+    let beforeReplaceRev = partialReplaceBook.head
+    try partialReplaceBook.commit(
+      [.between(partialReplaceBook.text, "The cedar grove was our shelter.")],
+      base: beforeReplaceRev, origin: .assistant)
+    let partialReplaceMatches = try HistorySearch.search(
+      query: "cedar", in: partialReplaceBook
+    ).matches
+    let savedOriginal = try #require(
+      partialReplaceMatches.first { $0.text == originalSentence })
+    #expect(savedOriginal.lastPresentRevisionID == beforeReplaceRev)
+    #expect(!savedOriginal.inCurrentDocument)
+    #expect(
+      partialReplaceMatches.contains {
+        $0.text == "The cedar grove was our shelter." && $0.inCurrentDocument
+      })
+
+    // 2. Extreme offsets (Int.max) must not overflow or crash in search_history or list_revisions.
+    var runner = AgentToolRunner(book: typedBook, selection: NSRange(location: 0, length: 0))
+    let hugeSearch = try decodeJSON(
+      runner.execute(
+        name: "search_history",
+        argumentsJSON: "{\"query\":\"cedar\",\"offset\":\(Int.max),\"limit\":50}"))
+    #expect(hugeSearch["match_count"] == .int(0))
+    #expect(hugeSearch["has_more"] == .bool(false))
+
+    let hugeList = try decodeJSON(
+      runner.execute(
+        name: "list_revisions",
+        argumentsJSON: "{\"offset\":\(Int.max),\"limit\":50}"))
+    #expect(hugeList["returned_count"] == .int(0))
+    #expect(hugeList["has_more"] == .bool(false))
+
+    let negSearch = try decodeJSON(
+      runner.execute(
+        name: "search_history",
+        argumentsJSON: "{\"query\":\"cedar\",\"offset\":-1}"))
+    #expect(negSearch["error"] != nil)
+
+    // 3. Pagination across >1,000 distinct matches is deterministic with zero skips or duplicates.
+    var manyBook = Notebook()
+    let manyRoot = manyBook.head
+    for i in 0..<1_250 {
+      try manyBook.checkout(manyRoot)
+      try manyBook.commit(
+        [.between("", "cedar passage \(i)")],
+        base: manyRoot, origin: .writer)
+    }
+
+    var seenTexts: Set<String> = []
+    var expectedTotal: Int?
+    var offset = 0
+    while true {
+      let page = try HistorySearch.search(query: "cedar", in: manyBook, limit: 50, offset: offset)
+      #expect(page.truncated)
+      if let expectedTotal {
+        #expect(page.totalCount == expectedTotal)
+      } else {
+        expectedTotal = page.totalCount
+        #expect(page.totalCount == 1_000)
+      }
+      for match in page.matches {
+        #expect(seenTexts.insert(match.text).inserted)
+      }
+      if !page.hasMore { break }
+      offset += page.matches.count
+    }
+    #expect(seenTexts.count == expectedTotal)
+  }
+
+  @Test func testAssistantClientMultiTurnToolLoopAndRecovery() async throws {
+    var book = Notebook()
+    let root = book.head
+    try book.commit(
+      [.between("", "Intro\nRemember the cedar tree by the lake.\nOutro")],
+      base: root, origin: .writer)
+    let withCedar = book.head
+    try book.commit([.between(book.text, "Intro\nOutro")], base: withCedar, origin: .writer)
+    book.messages.append(Message(fromWriter: true, text: "Bring back the cedar sentence."))
+
+    actor MockServer {
+      var requests: [[String: JSONValue]] = []
+      var responses: [String]
+
+      init(responses: [String]) { self.responses = responses }
+
+      func next(for request: URLRequest) throws -> (Data, URLResponse) {
+        if let body = request.httpBody,
+          case .object(let parsed) = try JSONDecoder().decode(JSONValue.self, from: body)
+        {
+          requests.append(parsed)
+        }
+        let body = responses.removeFirst()
+        let http = HTTPURLResponse(
+          url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+        return (Data(body.utf8), http)
+      }
+    }
+
+    let server = MockServer(responses: [
+      // Round 1: model searches history.
+      """
+      {
+        "choices": [{
+          "message": {
+            "role": "assistant",
+            "content": null,
+            "tool_calls": [{
+              "id": "call_1",
+              "type": "function",
+              "function": {
+                "name": "search_history",
+                "arguments": "{\\"query\\":\\"cedar\\"}"
+              }
+            }]
+          }
+        }]
+      }
+      """,
+      // Round 2: model first sends a bad old_text, then we test self-correction.
+      """
+      {
+        "choices": [{
+          "message": {
+            "role": "assistant",
+            "content": null,
+            "tool_calls": [{
+              "id": "call_2",
+              "type": "function",
+              "function": {
+                "name": "propose_edits",
+                "arguments": "{\\"edits\\":[{\\"old_text\\":\\"Nonexistent\\",\\"new_text\\":\\"x\\"}]}"
+              }
+            }]
+          }
+        }]
+      }
+      """,
+      // Round 3: model corrects itself and stages the exact recovered sentence.
+      """
+      {
+        "choices": [{
+          "message": {
+            "role": "assistant",
+            "content": null,
+            "tool_calls": [{
+              "id": "call_3",
+              "type": "function",
+              "function": {
+                "name": "propose_edits",
+                "arguments": "{\\"edits\\":[{\\"old_text\\":\\"Intro\\\\nOutro\\",\\"new_text\\":\\"Intro\\\\nRemember the cedar tree by the lake.\\\\nOutro\\"}]}"
+              }
+            }]
+          }
+        }]
+      }
+      """,
+      // Round 4: final natural-language answer.
+      """
+      {
+        "choices": [{
+          "message": {
+            "role": "assistant",
+            "content": "I found the deleted cedar sentence and staged an edit to restore it."
+          }
+        }]
+      }
+      """,
+    ])
+
+    let client = AssistantClient(
+      provider: .openAI,
+      model: "gpt-test",
+      key: "sk-test",
+      transport: { req in try await server.next(for: req) })
+
+    let reply = try await client.reply(in: book, selection: NSRange(location: 0, length: 0))
+    #expect(!reply.fromWriter)
+    #expect(reply.text == "I found the deleted cedar sentence and staged an edit to restore it.")
+    let proposal = try #require(reply.proposal)
+    #expect(proposal.base == book.head)
+
+    try book.commit(proposal.edits, base: proposal.base, origin: .assistant)
+    #expect(book.text == "Intro\nRemember the cedar tree by the lake.\nOutro")
+
+    let recordedRequests = await server.requests
+    #expect(recordedRequests.count == 4)
+    // Verify round 2 received tool output from search_history containing the exact deleted line.
+    if case .array(let msgs) = recordedRequests[1]["messages"],
+      case .object(let toolMsg) = msgs.last,
+      case .string(let toolContent) = toolMsg["content"]
+    {
+      #expect(toolMsg["role"] == .string("tool"))
+      #expect(toolMsg["tool_call_id"] == .string("call_1"))
+      #expect(toolContent.contains("Remember the cedar tree by the lake."))
+    } else {
+      Issue.record("Expected tool result message in second request")
+    }
+    // Verify round 3 received the error message from failed propose_edits so the model could retry.
+    if case .array(let msgs) = recordedRequests[2]["messages"],
+      case .object(let toolMsg) = msgs.last,
+      case .string(let toolContent) = toolMsg["content"]
+    {
+      #expect(toolMsg["tool_call_id"] == .string("call_2"))
+      #expect(toolContent.contains("error"))
+    } else {
+      Issue.record("Expected tool error message in third request")
+    }
+  }
+
+  @Test func testAssistantClientFinalizesAtToolRoundLimitAndSurfacesHTTPErrors() async throws {
+    var book = Notebook()
+    try book.commit([.between("", "Hello")], base: book.head, origin: .writer)
+
+    actor LimitServer {
+      var toolChoices: [String?] = []
+      var sawTools: [Bool] = []
+      var echoedReasoningDetails = false
+      var echoedToolExtra = false
+      var initialRoles: [String] = []
+      var step = 0
+
+      func next(for request: URLRequest) throws -> (Data, URLResponse) {
+        if let body = request.httpBody,
+          case .object(let parsed) = try JSONDecoder().decode(JSONValue.self, from: body)
+        {
+          sawTools.append(parsed["tools"] != nil)
+          if case .string(let choice) = parsed["tool_choice"] {
+            toolChoices.append(choice)
+          } else {
+            toolChoices.append(nil)
+          }
+          if step == 0, case .array(let msgs) = parsed["messages"] {
+            initialRoles = msgs.compactMap {
+              if case .object(let obj) = $0, case .string(let role) = obj["role"] { return role }
+              return nil
+            }
+            // Untrusted document content must stay out of the system message.
+            if case .object(let sysObj) = msgs.first,
+              case .string(let sysContent) = sysObj["content"]
+            {
+              #expect(!sysContent.contains("Hello"))
+              #expect(!sysContent.contains("<document_context>"))
+            }
+            if case .object(let userObj) = msgs.last,
+              case .string(let userContent) = userObj["content"]
+            {
+              #expect(userContent.contains("<document_context>"))
+              #expect(userContent.contains("Hello"))
+            }
+          }
+          if step == 1, case .array(let msgs) = parsed["messages"] {
+            for msg in msgs {
+              if case .object(let obj) = msg, obj["role"] == .string("assistant") {
+                if obj["reasoning_details"] == .string("opaque-trace") {
+                  echoedReasoningDetails = true
+                }
+                if case .array(let calls) = obj["tool_calls"],
+                  case .object(let call) = calls.first,
+                  call["extra_content"] == .object(["thought_signature": .string("sig-123")])
+                {
+                  echoedToolExtra = true
+                }
+              }
+            }
+          }
+        }
+        step += 1
+        let json: String
+        if step == 1 {
+          json = """
+            {
+              "choices": [{
+                "message": {
+                  "role": "assistant",
+                  "content": null,
+                  "reasoning_details": "opaque-trace",
+                  "tool_calls": [{
+                    "id": "call_limit",
+                    "extra_content": {"thought_signature": "sig-123"},
+                    "function": {
+                      "name": "propose_edits",
+                      "arguments": "{\\"edits\\":[{\\"old_text\\":\\"Hello\\",\\"new_text\\":\\"Hello!\\"}]}"
+                    }
+                  }]
+                }
+              }]
+            }
+            """
+        } else {
+          json = """
+            {
+              "choices": [{
+                "message": {
+                  "role": "assistant",
+                  "content": ""
+                }
+              }]
+            }
+            """
+        }
+        let http = HTTPURLResponse(
+          url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+        return (Data(json.utf8), http)
+      }
+    }
+
+    // Leading assistant message and consecutive user messages should normalize cleanly.
+    book.messages.append(Message(fromWriter: false, text: "Leading assistant"))
+    book.messages.append(Message(fromWriter: true, text: "First prompt"))
+    book.messages.append(Message(fromWriter: true, text: "Follow-up prompt"))
+
+    let limitServer = LimitServer()
+    let client = AssistantClient(
+      provider: .openRouter,
+      model: "test-model",
+      key: "sk-test",
+      maxToolRounds: 1,
+      transport: { req in try await limitServer.next(for: req) })
+
+    let reply = try await client.reply(in: book, selection: NSRange(location: 0, length: 0))
+    #expect(reply.text == "Prepared a proposed edit for your review.")
+    #expect(reply.proposal?.edits.count == 1)
+    #expect(await limitServer.sawTools == [true, true])
+    #expect(await limitServer.toolChoices == ["auto", "none"])
+    #expect(await limitServer.initialRoles == ["system", "user"])
+    #expect(await limitServer.echoedReasoningDetails)
+    #expect(await limitServer.echoedToolExtra)
+
+    // HTTP error detail extraction.
+    let failingClient = AssistantClient(
+      provider: .openAI,
+      model: "bad-model",
+      key: "sk-test",
+      transport: { req in
+        let http = HTTPURLResponse(
+          url: req.url!, statusCode: 400, httpVersion: nil, headerFields: nil)!
+        return (Data("{\"error\":{\"message\":\"Tools not supported for this model\"}}".utf8), http)
+      })
+    do {
+      _ = try await failingClient.reply(in: book, selection: NSRange(location: 0, length: 0))
+      Issue.record("Expected error")
+    } catch let error as AssistantClient.Failure {
+      #expect(error.message.contains("HTTP 400"))
+      #expect(error.message.contains("Tools not supported for this model"))
+    }
+  }
+}

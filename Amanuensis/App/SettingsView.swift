@@ -65,7 +65,7 @@ struct SettingsView: View {
           SecureField("API key", text: $key)
         } footer: {
           Text(
-            "Use a model that supports Chat Completions. Sending a message shares the document, selection, and recent conversation with this provider."
+            "Use a model that supports Chat Completions with tool calling. Sending a message can share the document, selection, recent conversation, and requested revision history with this provider."
           )
         }
         .textInputAutocapitalization(.never)

@@ -138,10 +138,27 @@ final class NotebookDatabase {
     }
     guard editsByRevision.isEmpty else { throw NotebookError.invalidHistory }
 
+    var proposalEditsByMessage: [UUID: [Edit]] = [:]
+    try queryEach(
+      "SELECT message_id, position, utf8_offset, removed, inserted FROM proposal_edits ORDER BY message_id, position ASC;"
+    ) { stmt in
+      let msgString = try columnText(stmt, 0)
+      guard let msgID = UUID(uuidString: msgString) else { throw NotebookError.invalidHistory }
+      let position = Int(sqlite3_column_int64(stmt, 1))
+      guard position == proposalEditsByMessage[msgID, default: []].count else {
+        throw NotebookError.invalidHistory
+      }
+      let offset = Int(sqlite3_column_int64(stmt, 2))
+      let removed = try columnText(stmt, 3)
+      let inserted = try columnText(stmt, 4)
+      proposalEditsByMessage[msgID, default: []].append(
+        Edit(offset: offset, removed: removed, inserted: inserted))
+    }
+
     var messages: [Message] = []
     try queryEach(
       """
-      SELECT id, from_writer, text, proposal_base_id, proposal_offset, proposal_removed, proposal_inserted
+      SELECT id, from_writer, text, proposal_base_id, proposal_edit_count
       FROM messages
       ORDER BY seq ASC;
       """
@@ -155,20 +172,25 @@ final class NotebookDatabase {
       if let baseString = columnOptionalText(stmt, 3) {
         guard
           let base = UUID(uuidString: baseString),
-          sqlite3_column_type(stmt, 4) != SQLITE_NULL,
-          let removed = columnOptionalText(stmt, 5),
-          let inserted = columnOptionalText(stmt, 6)
+          sqlite3_column_type(stmt, 4) != SQLITE_NULL
         else {
           throw NotebookError.invalidHistory
         }
-        let offset = Int(sqlite3_column_int64(stmt, 4))
-        proposal = Proposal(
-          base: base, edit: Edit(offset: offset, removed: removed, inserted: inserted))
+        let expectedCount = Int(sqlite3_column_int64(stmt, 4))
+        let edits = proposalEditsByMessage.removeValue(forKey: id) ?? []
+        guard expectedCount > 0, edits.count == expectedCount else {
+          throw NotebookError.invalidHistory
+        }
+        proposal = Proposal(base: base, edits: edits)
       } else {
+        guard sqlite3_column_type(stmt, 4) == SQLITE_NULL else {
+          throw NotebookError.invalidHistory
+        }
         proposal = nil
       }
       messages.append(Message(id: id, fromWriter: fromWriter, text: text, proposal: proposal))
     }
+    guard proposalEditsByMessage.isEmpty else { throw NotebookError.invalidHistory }
 
     return try Notebook(
       revisions: revisions, head: state.head, text: state.text, messages: messages)
@@ -251,6 +273,7 @@ final class NotebookDatabase {
       try tableRowCount("revisions")
       + tableRowCount("edits")
       + tableRowCount("messages")
+      + tableRowCount("proposal_edits")
     guard leftover == 0 else { throw NotebookError.invalidHistory }
     return true
   }
@@ -285,7 +308,7 @@ final class NotebookDatabase {
           CREATE TABLE IF NOT EXISTS edits (
             revision_id TEXT NOT NULL REFERENCES revisions(id) ON DELETE CASCADE,
             position INTEGER NOT NULL,
-            utf8_offset INTEGER NOT NULL,
+            utf8_offset INTEGER NOT NULL CHECK (utf8_offset >= 0),
             removed TEXT NOT NULL,
             inserted TEXT NOT NULL,
             PRIMARY KEY (revision_id, position)
@@ -303,14 +326,21 @@ final class NotebookDatabase {
             from_writer INTEGER NOT NULL CHECK (from_writer IN (0, 1)),
             text TEXT NOT NULL,
             proposal_base_id TEXT REFERENCES revisions(id),
-            proposal_offset INTEGER,
-            proposal_removed TEXT,
-            proposal_inserted TEXT,
+            proposal_edit_count INTEGER,
             CHECK (
-              (proposal_base_id IS NULL AND proposal_offset IS NULL AND proposal_removed IS NULL AND proposal_inserted IS NULL)
+              (proposal_base_id IS NULL AND proposal_edit_count IS NULL)
               OR
-              (proposal_base_id IS NOT NULL AND proposal_offset IS NOT NULL AND proposal_removed IS NOT NULL AND proposal_inserted IS NOT NULL)
+              (proposal_base_id IS NOT NULL AND proposal_edit_count > 0)
             )
+          );
+
+          CREATE TABLE IF NOT EXISTS proposal_edits (
+            message_id TEXT NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+            position INTEGER NOT NULL,
+            utf8_offset INTEGER NOT NULL CHECK (utf8_offset >= 0),
+            removed TEXT NOT NULL,
+            inserted TEXT NOT NULL,
+            PRIMARY KEY (message_id, position)
           );
 
           PRAGMA user_version = \(Self.schemaVersion);
@@ -326,6 +356,7 @@ final class NotebookDatabase {
   // MARK: - Row Operations
 
   private func clearAllTables() throws {
+    try execute("DELETE FROM proposal_edits;")
     try execute("DELETE FROM messages;")
     try execute("DELETE FROM notebook_state;")
     try execute("DELETE FROM edits;")
@@ -394,11 +425,14 @@ final class NotebookDatabase {
   }
 
   private func insertMessage(_ message: Message) throws {
+    if let proposal = message.proposal, proposal.edits.isEmpty {
+      throw NotebookError.invalidHistory
+    }
     try withStatement(
       """
       INSERT INTO messages (
-        id, from_writer, text, proposal_base_id, proposal_offset, proposal_removed, proposal_inserted
-      ) VALUES (?, ?, ?, ?, ?, ?, ?);
+        id, from_writer, text, proposal_base_id, proposal_edit_count
+      ) VALUES (?, ?, ?, ?, ?);
       """
     ) { stmt in
       try bindText(stmt, 1, message.id.uuidString)
@@ -406,16 +440,28 @@ final class NotebookDatabase {
       try bindText(stmt, 3, message.text)
       if let proposal = message.proposal {
         try bindText(stmt, 4, proposal.base.uuidString)
-        try bindInt64(stmt, 5, Int64(proposal.edit.offset))
-        try bindText(stmt, 6, proposal.edit.removed)
-        try bindText(stmt, 7, proposal.edit.inserted)
+        try bindInt64(stmt, 5, Int64(proposal.edits.count))
       } else {
         try bindNull(stmt, 4)
         try bindNull(stmt, 5)
-        try bindNull(stmt, 6)
-        try bindNull(stmt, 7)
       }
       try stepDone(stmt)
+    }
+
+    guard let proposal = message.proposal else { return }
+    try withStatement(
+      "INSERT INTO proposal_edits (message_id, position, utf8_offset, removed, inserted) VALUES (?, ?, ?, ?, ?);"
+    ) { stmt in
+      for (index, edit) in proposal.edits.enumerated() {
+        sqlite3_reset(stmt)
+        sqlite3_clear_bindings(stmt)
+        try bindText(stmt, 1, message.id.uuidString)
+        try bindInt64(stmt, 2, Int64(index))
+        try bindInt64(stmt, 3, Int64(edit.offset))
+        try bindText(stmt, 4, edit.removed)
+        try bindText(stmt, 5, edit.inserted)
+        try stepDone(stmt)
+      }
     }
   }
 

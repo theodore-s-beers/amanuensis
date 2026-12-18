@@ -50,11 +50,23 @@ struct NotebookTests {
     try db.commit([.between("", "New line")], base: root, origin: .writer, in: &book)
     let alternate = book.head
 
-    let reply = try HistorySearch.recoverLine(containing: "lost", in: book)
-    let proposal = try #require(reply.proposal)
+    let matches = try HistorySearch.search(query: "lost", in: book).matches
+    let found = try #require(matches.first)
+    #expect(found.text == "Lost line")
+    #expect(found.lastPresentRevisionID == old)
+    #expect(!found.inCurrentDocument)
+    #expect(!found.onCurrentBranch)
+
+    let proposal = Proposal(
+      base: alternate,
+      edits: [
+        Edit(offset: book.text.utf8.count, removed: "", inserted: "\n"),
+        Edit(offset: book.text.utf8.count + 1, removed: "", inserted: found.text),
+      ])
+    let reply = Message(fromWriter: false, text: "Found earlier line.", proposal: proposal)
     try db.appendMessage(Message(fromWriter: true, text: "Find lost"), in: &book)
     try db.appendMessage(reply, in: &book)
-    try db.commit([proposal.edit], base: proposal.base, origin: .assistant, in: &book)
+    try db.commit(proposal.edits, base: proposal.base, origin: .assistant, in: &book)
     #expect(book.text == "New line\nLost line")
 
     let beforeRestore = book.head
@@ -73,8 +85,9 @@ struct NotebookTests {
     #expect(reloaded.messages[0].fromWriter)
     #expect(reloaded.messages[0].proposal == nil)
     #expect(reloaded.messages[1].proposal?.base == alternate)
-    #expect(reloaded.messages[1].proposal?.edit.removed == "")
-    #expect(reloaded.messages[1].proposal?.edit.inserted == "\nLost line")
+    #expect(reloaded.messages[1].proposal?.edits.count == 2)
+    #expect(reloaded.messages[1].proposal?.edits[0].inserted == "\n")
+    #expect(reloaded.messages[1].proposal?.edits[1].inserted == "Lost line")
   }
 
   @Test func testSQLitePreservesUnicodeAndEmbeddedNUL() throws {
@@ -104,7 +117,7 @@ struct NotebookTests {
     }
     let msg = try #require(reloaded.messages.first)
     #expect(Array(msg.text.utf8) == Array("a\0b e\u{301}".utf8))
-    #expect(Array((msg.proposal?.edit.inserted ?? "").utf8) == Array("x\0y".utf8))
+    #expect(Array((msg.proposal?.edits.first?.inserted ?? "").utf8) == Array("x\0y".utf8))
   }
 
   @Test func testSQLiteResetPurgesDeletedContent() throws {
@@ -181,7 +194,26 @@ struct NotebookTests {
     legacy.messages.append(Message(fromWriter: true, text: "Keep going"))
 
     let legacyURL = directory.appendingPathComponent("notebook.json")
-    try JSONEncoder().encode(legacy).write(to: legacyURL, options: .atomic)
+    // Verify legacy single-edit JSON proposal encoding also migrates cleanly.
+    let legacyJSON = """
+      {
+        "revisions": \(String(decoding: try JSONEncoder().encode(legacy.revisions), as: UTF8.self)),
+        "head": "\(legacy.head.uuidString)",
+        "text": "Draft 2",
+        "messages": [
+          {
+            "id": "\(UUID().uuidString)",
+            "fromWriter": false,
+            "text": "Keep going",
+            "proposal": {
+              "base": "\(branchA.uuidString)",
+              "edit": { "offset": 0, "removed": "Draft 1", "inserted": "Draft 2" }
+            }
+          }
+        ]
+      }
+      """
+    try Data(legacyJSON.utf8).write(to: legacyURL, options: .atomic)
 
     let dbURL = directory.appendingPathComponent("notebook.sqlite")
     let (_, migrated) = try NotebookDatabase.open(url: dbURL, migratingLegacyJSON: legacyURL)
@@ -189,6 +221,8 @@ struct NotebookTests {
     #expect(migrated.text == "Draft 2")
     #expect(try migrated.content(at: branchA) == "Draft 1")
     #expect(migrated.messages.count == 1)
+    #expect(migrated.messages[0].proposal?.edits.count == 1)
+    #expect(migrated.messages[0].proposal?.edits[0].inserted == "Draft 2")
     #expect(!FileManager.default.fileExists(atPath: legacyURL.path))
 
     let reopened = try NotebookDatabase(url: dbURL).load()
@@ -196,6 +230,7 @@ struct NotebookTests {
     #expect(reopened.text == "Draft 2")
     #expect(try reopened.content(at: branchA) == "Draft 1")
     #expect(reopened.messages.count == 1)
+    #expect(reopened.messages[0].proposal?.edits.count == 1)
   }
 
   @Test func testSQLiteRecoversFromInterruptedLegacyMigration() throws {
@@ -394,6 +429,40 @@ struct NotebookTests {
     #expect(FileManager.default.fileExists(atPath: leftoverLegacyURL.path))
     #expect(throws: NotebookError.self) {
       _ = try NotebookDatabase(url: leftoverURL).load()
+    }
+
+    // Case 4: Missing trailing edit in proposal_edits.
+    let proposalURL = directory.appendingPathComponent("missing-proposal-edit.sqlite")
+    let msgID: UUID
+    do {
+      var (db, book) = try NotebookDatabase.open(url: proposalURL)
+      try db.commit([.between("", "ab")], base: book.head, origin: .writer, in: &book)
+      let msg = Message(
+        fromWriter: false,
+        text: "Multi-edit proposal",
+        proposal: Proposal(
+          base: book.head,
+          edits: [
+            Edit(offset: 0, removed: "a", inserted: "A"),
+            Edit(offset: 1, removed: "b", inserted: "B"),
+          ]))
+      msgID = msg.id
+      try db.appendMessage(msg, in: &book)
+    }
+
+    do {
+      var rawDB: OpaquePointer?
+      #expect(sqlite3_open(proposalURL.path, &rawDB) == SQLITE_OK)
+      defer { if let rawDB { sqlite3_close(rawDB) } }
+      #expect(
+        sqlite3_exec(
+          rawDB,
+          "DELETE FROM proposal_edits WHERE message_id = '\(msgID.uuidString)' AND position = 1;",
+          nil, nil, nil) == SQLITE_OK)
+    }
+
+    #expect(throws: NotebookError.self) {
+      _ = try NotebookDatabase(url: proposalURL).load()
     }
   }
 
