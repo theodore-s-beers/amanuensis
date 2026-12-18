@@ -94,8 +94,11 @@ struct Workspace: View {
         isPresented: $deleting, titleVisibility: .visible
       ) {
         Button("Delete permanently", role: .destructive) {
-          if store.update({ $0 = Notebook() }) {
+          let previousHead = store.book.head
+          store.reset()
+          if store.book.head != previousHead {
             selection = nil
+            selectedPassage = nil
             draft = ""
           }
         }
@@ -126,9 +129,8 @@ struct Workspace: View {
       text: Binding(
         get: { store.book.text },
         set: { new in
-          store.update { book in
-            try book.commit([.between(book.text, new)], base: book.head, origin: .writer)
-          }
+          store.commit(
+            [.between(store.book.text, new)], base: store.book.head, origin: .writer)
         }), selection: $selection
     )
     .font(.body).padding(.horizontal, 12)
@@ -162,9 +164,7 @@ struct Workspace: View {
                   Text(proposal.edit.inserted).foregroundStyle(.tint)
                   Button(proposal.base == store.book.head ? "Apply edit" : "Earlier proposal") {
                     selection = nil
-                    store.update { book in
-                      try book.commit([proposal.edit], base: proposal.base, origin: .assistant)
-                    }
+                    store.commit([proposal.edit], base: proposal.base, origin: .assistant)
                   }.disabled(proposal.base != store.book.head)
                 }
               }.id(message.id)
@@ -191,7 +191,7 @@ struct Workspace: View {
   private func checkout(_ id: UUID) {
     selection = nil
     selectedPassage = nil
-    store.update { try $0.checkout(id) }
+    store.checkout(id)
   }
 
   @MainActor private func send() async {
@@ -208,7 +208,7 @@ struct Workspace: View {
       let range =
         selectedPassage.flatMap { $0.revision == store.book.head ? $0.range : nil }
         ?? NSRange(location: 0, length: 0)
-      guard store.update({ $0.messages.append(Message(fromWriter: true, text: prompt)) }) else {
+      guard store.appendMessage(Message(fromWriter: true, text: prompt)) else {
         return
       }
       draft = ""
@@ -216,7 +216,7 @@ struct Workspace: View {
       defer { sending = false }
       let reply = try await AssistantClient(provider: provider, model: model, key: key)
         .reply(in: store.book, selection: range)
-      store.update { $0.messages.append(reply) }
+      store.appendMessage(reply)
     } catch { store.error = error.localizedDescription }
   }
 }

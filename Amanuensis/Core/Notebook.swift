@@ -89,6 +89,74 @@ struct Notebook: Codable {
     head = root.id
   }
 
+  init(revisions: [Revision], head: UUID, text: String, messages: [Message]) throws {
+    self.revisions = revisions
+    self.head = head
+    self.text = text
+    self.messages = messages
+
+    var remainingChildren: [UUID: Int] = [:]
+    for revision in revisions {
+      if let parent = revision.parent {
+        remainingChildren[parent, default: 0] += 1
+      }
+    }
+
+    var knownIDs: Set<UUID> = []
+    knownIDs.reserveCapacity(revisions.count)
+    var activeText: [UUID: String] = [:]
+    var headText: String?
+    var sawRoot = false
+
+    for revision in revisions {
+      guard knownIDs.insert(revision.id).inserted else { throw NotebookError.invalidHistory }
+
+      let currentText: String
+      if let parent = revision.parent {
+        guard let parentText = activeText[parent], !revision.edits.isEmpty else {
+          throw NotebookError.invalidHistory
+        }
+        let nextText: String
+        do {
+          nextText = try revision.edits.reduce(parentText) { try $1.apply(to: $0) }
+        } catch {
+          throw NotebookError.invalidHistory
+        }
+        guard !Self.utf8Equal(nextText, parentText) else {
+          throw NotebookError.invalidHistory
+        }
+        let remaining = (remainingChildren[parent] ?? 1) - 1
+        if remaining == 0 {
+          remainingChildren.removeValue(forKey: parent)
+          activeText.removeValue(forKey: parent)
+        } else {
+          remainingChildren[parent] = remaining
+        }
+        currentText = nextText
+      } else {
+        guard !sawRoot, revision.edits.isEmpty else { throw NotebookError.invalidHistory }
+        sawRoot = true
+        currentText = ""
+      }
+
+      if revision.id == head {
+        headText = currentText
+      }
+      if remainingChildren[revision.id] != nil {
+        activeText[revision.id] = currentText
+      }
+    }
+
+    guard let headText, Self.utf8Equal(headText, text) else {
+      throw NotebookError.invalidHistory
+    }
+    for message in messages {
+      if let base = message.proposal?.base, !knownIDs.contains(base) {
+        throw NotebookError.invalidHistory
+      }
+    }
+  }
+
   var current: Revision { revisions.first { $0.id == head }! }
   var children: [Revision] { revisions.filter { $0.parent == head } }
 
@@ -103,14 +171,20 @@ struct Notebook: Codable {
     return try path.reversed().flatMap(\.edits).reduce("") { try $1.apply(to: $0) }
   }
 
-  mutating func commit(_ edits: [Edit], base: UUID, origin: Origin) throws {
+  @discardableResult
+  mutating func commit(_ edits: [Edit], base: UUID, origin: Origin) throws -> Revision? {
     guard base == head else { throw NotebookError.staleRevision }
     let result = try edits.reduce(text) { try $1.apply(to: $0) }
-    guard !result.utf8.elementsEqual(text.utf8) else { return }
+    guard !Self.utf8Equal(result, text) else { return nil }
     let revision = Revision(id: UUID(), parent: head, date: Date(), origin: origin, edits: edits)
     revisions.append(revision)
     head = revision.id
     text = result
+    return revision
+  }
+
+  private static func utf8Equal(_ lhs: String, _ rhs: String) -> Bool {
+    lhs.utf8.count == rhs.utf8.count && lhs.utf8.elementsEqual(rhs.utf8)
   }
 
   mutating func checkout(_ id: UUID) throws {
@@ -118,29 +192,8 @@ struct Notebook: Codable {
     head = id
   }
 
-  mutating func restore(_ id: UUID) throws {
+  @discardableResult
+  mutating func restore(_ id: UUID) throws -> Revision? {
     try commit([.between(text, try content(at: id))], base: head, origin: .restoration)
-  }
-}
-
-struct NotebookFile {
-  let url: URL
-
-  func load() throws -> Notebook {
-    do {
-      let book = try JSONDecoder().decode(Notebook.self, from: Data(contentsOf: url))
-      guard try book.content(at: book.head).utf8.elementsEqual(book.text.utf8) else {
-        throw NotebookError.invalidHistory
-      }
-      return book
-    } catch let error as CocoaError where error.code == .fileReadNoSuchFile {
-      return Notebook()
-    }
-  }
-
-  func save(_ book: Notebook) throws {
-    try FileManager.default.createDirectory(
-      at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-    try JSONEncoder().encode(book).write(to: url, options: .atomic)
   }
 }

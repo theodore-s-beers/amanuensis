@@ -15,7 +15,7 @@ struct HistoryView: View {
                 Text(content.isEmpty ? "Empty document" : content)
                   .textSelection(.enabled)
                 Button("Restore this version") {
-                  if store.update({ try $0.restore(revision.id) }) { dismiss() }
+                  if store.restore(revision.id) { dismiss() }
                 }.disabled(content.utf8.elementsEqual(store.book.text.utf8))
               } else {
                 Text("This revision could not be reconstructed.")
