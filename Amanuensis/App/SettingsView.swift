@@ -57,22 +57,37 @@ struct SettingsView: View {
   var body: some View {
     NavigationStack {
       Form {
-        Picker("Provider", selection: $provider) {
-          ForEach(Provider.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+        Section {
+          Picker("Provider", selection: $provider) {
+            ForEach(Provider.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+          }
         }
+        .listRowBackground(Theme.surface)
         Section {
           TextField("Model ID", text: $model)
+            .foregroundStyle(Theme.primaryText)
           SecureField("API key", text: $key)
+            .foregroundStyle(Theme.primaryText)
         } footer: {
           Text(
             "Use a model that supports Chat Completions with tool calling. Sending a message can share the document, selection, recent conversation, and requested revision history with this provider."
           )
+          .foregroundStyle(Theme.secondaryText)
         }
         .textInputAutocapitalization(.never)
         .autocorrectionDisabled()
-        if !error.isEmpty { Text(error).foregroundStyle(.red) }
+        .listRowBackground(Theme.surface)
+        if !error.isEmpty {
+          Text(error)
+            .foregroundStyle(Theme.red)
+            .listRowBackground(Theme.surface)
+        }
       }
+      .scrollContentBackground(.hidden)
+      .background(Theme.background.ignoresSafeArea())
       .navigationTitle("Assistant settings")
+      .navigationBarTitleDisplayMode(.inline)
+      .solarizedNavigationBar()
       .onChange(of: provider, initial: true) { _, provider in
         key = ""
         error = ""
@@ -99,5 +114,6 @@ struct SettingsView: View {
         }
       }
     }
+    .solarizedSheet()
   }
 }

@@ -120,10 +120,10 @@ struct Workspace: View {
             height: page == .split ? assistantHeight : height,
             alignment: .topLeading
           )
-          .background(.background)
+          .background(Theme.background)
           .overlay(alignment: .top) {
             if page == .split && !isAssistantPeek && focus != .assistant {
-              Divider()
+              Divider().overlay(Theme.border)
             }
           }
           .clipped()
@@ -132,6 +132,7 @@ struct Workspace: View {
           .allowsHitTesting(page != .document)
         }
         .frame(width: width, height: height, alignment: .topLeading)
+        .background(Theme.background)
         .animation(reduceMotion ? nil : .easeOut(duration: 0.2), value: focus)
         .clipped()
         .contentShape(Rectangle())
@@ -145,8 +146,10 @@ struct Workspace: View {
             if page == .document { show(.split) } else if page == .split { show(.assistant) }
           })
       }
+      .background(Theme.background.ignoresSafeArea())
       .navigationTitle(page == .split ? "Amanuensis" : page.rawValue)
       .navigationBarTitleDisplayMode(.inline)
+      .solarizedNavigationBar()
       .toolbar {
         ToolbarItemGroup(placement: .topBarLeading) {
           Button("Undo", systemImage: "arrow.uturn.backward") {
@@ -258,24 +261,24 @@ struct Workspace: View {
   private func paneHeader(title: String, isActive: Bool) -> some View {
     VStack(spacing: 0) {
       Rectangle()
-        .fill(isActive ? Color.accentColor : Color.clear)
+        .fill(isActive ? Theme.accent : Color.clear)
         .frame(height: isActive ? 2 : 0)
       HStack(spacing: 6) {
         if isActive {
           Circle()
-            .fill(Color.accentColor)
+            .fill(Theme.accent)
             .frame(width: 6, height: 6)
         }
         Text(title)
           .font(.caption.weight(.semibold))
-          .foregroundStyle(isActive ? Color.accentColor : Color.secondary)
+          .foregroundStyle(isActive ? Theme.accent : Theme.secondaryText)
         Spacer()
       }
       .padding(.horizontal, 16)
       .padding(.vertical, 6)
-      .background(isActive ? Color.accentColor.opacity(0.06) : Color.clear)
+      .background(isActive ? Theme.accent.opacity(0.08) : Theme.background)
       Divider()
-        .overlay(isActive ? Color.accentColor.opacity(0.35) : Color.clear)
+        .overlay(isActive ? Theme.accent.opacity(0.35) : Theme.border)
     }
   }
 
@@ -325,12 +328,16 @@ struct Workspace: View {
             VStack(alignment: .leading, spacing: 12) {
               if store.book.messages.isEmpty {
                 Text("Ask about your draft or recover an earlier passage.").foregroundStyle(
-                  .secondary)
+                  Theme.secondaryText)
               }
               ForEach(store.book.messages) { message in
                 VStack(alignment: .leading, spacing: 4) {
-                  Text(message.fromWriter ? "You" : "Assistant").font(.caption.bold())
-                  Text(message.text).textSelection(.enabled)
+                  Text(message.fromWriter ? "You" : "Assistant")
+                    .font(.caption.bold())
+                    .foregroundStyle(Theme.secondaryText)
+                  Text(message.text)
+                    .foregroundStyle(Theme.primaryText)
+                    .textSelection(.enabled)
                   if let proposal = message.proposal {
                     ProposalCard(
                       store: store,
@@ -392,14 +399,14 @@ struct Workspace: View {
         }
         if let selectedText = editor.activeSelectedText(in: store) {
           HStack(spacing: 6) {
-            Image(systemName: "selection.pin.in.out").foregroundStyle(.secondary)
+            Image(systemName: "selection.pin.in.out").foregroundStyle(Theme.secondaryText)
             Text("Selection in context (\(selectedText.count) chars)")
-              .font(.caption).foregroundStyle(.secondary)
+              .font(.caption).foregroundStyle(Theme.secondaryText)
             Spacer()
             Button {
               editor.selectedPassage = nil
             } label: {
-              Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary)
+              Image(systemName: "xmark.circle.fill").foregroundStyle(Theme.secondaryText)
             }.accessibilityLabel("Clear selection context")
           }
         }
@@ -408,18 +415,29 @@ struct Workspace: View {
             ProgressView().controlSize(.small)
             Text(store.assistantStatus ?? AssistantClient.Progress.thinking.displayText)
               .font(.caption)
-              .foregroundStyle(.secondary)
+              .foregroundStyle(Theme.secondaryText)
               .lineLimit(1)
             Spacer()
           }
         }
         HStack {
           TextField("Message the assistant", text: $draft, axis: .vertical)
-            .lineLimit(1...3).textFieldStyle(.roundedBorder).focused($assistantFocused)
+            .lineLimit(1...3)
+            .foregroundStyle(Theme.primaryText)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 8)
+            .background(Theme.surface, in: RoundedRectangle(cornerRadius: 10))
+            .overlay(
+              RoundedRectangle(cornerRadius: 10)
+                .strokeBorder(
+                  assistantFocused ? Theme.accent.opacity(0.6) : Theme.border,
+                  lineWidth: 1)
+            )
+            .focused($assistantFocused)
           if sending {
             Button("Cancel", systemImage: "stop.circle.fill") { store.cancelAssistantRequest() }
               .labelStyle(.iconOnly).font(.title2)
-              .tint(.red)
+              .tint(Theme.red)
               .accessibilityLabel("Cancel assistant request")
           } else {
             Button("Send", systemImage: "arrow.up.circle.fill") { startSend() }
@@ -441,23 +459,23 @@ struct Workspace: View {
       HStack(spacing: 8) {
         Image(systemName: "doc.text")
           .font(.caption.weight(.semibold))
-          .foregroundStyle(.secondary)
+          .foregroundStyle(Theme.secondaryText)
         Text("Document")
           .font(.caption.weight(.semibold))
-          .foregroundStyle(.primary)
+          .foregroundStyle(Theme.primaryText)
         Text(Self.compactPreview(store.book.text, fallback: "Empty document"))
           .font(.caption)
-          .foregroundStyle(.secondary)
+          .foregroundStyle(Theme.secondaryText)
           .lineLimit(1)
         Spacer(minLength: 4)
         Image(systemName: "chevron.down")
           .font(.caption2.weight(.semibold))
-          .foregroundStyle(.tertiary)
+          .foregroundStyle(Theme.tertiaryText)
       }
       .padding(.horizontal, 16)
       .frame(maxWidth: .infinity, minHeight: height, maxHeight: height, alignment: .leading)
-      .background(Color(uiColor: .secondarySystemBackground))
-      .overlay(alignment: .bottom) { Divider() }
+      .background(Theme.surface)
+      .overlay(alignment: .bottom) { Divider().overlay(Theme.border) }
     }
     .buttonStyle(.plain)
     .accessibilityLabel("Switch to Document")
@@ -477,38 +495,38 @@ struct Workspace: View {
           ProgressView().controlSize(.small)
           Text(store.assistantStatus ?? AssistantClient.Progress.thinking.displayText)
             .font(.caption)
-            .foregroundStyle(.secondary)
+            .foregroundStyle(Theme.secondaryText)
             .lineLimit(1)
         } else {
           Image(systemName: "bubble.left")
             .font(.caption.weight(.semibold))
-            .foregroundStyle(.secondary)
+            .foregroundStyle(Theme.secondaryText)
           Text("Assistant")
             .font(.caption.weight(.semibold))
-            .foregroundStyle(.primary)
+            .foregroundStyle(Theme.primaryText)
           if hasReadyProposal {
-            HistoryBadge(title: "Proposal ready", color: .accentColor)
+            HistoryBadge(title: "Proposal ready", color: Theme.accent)
           } else if let lastMessage {
             Text(Self.compactPreview(lastMessage.text, fallback: "Ask or recover…"))
               .font(.caption)
-              .foregroundStyle(.secondary)
+              .foregroundStyle(Theme.secondaryText)
               .lineLimit(1)
           } else {
             Text("Ask or recover…")
               .font(.caption)
-              .foregroundStyle(.secondary)
+              .foregroundStyle(Theme.secondaryText)
               .lineLimit(1)
           }
         }
         Spacer(minLength: 4)
         Image(systemName: "chevron.up")
           .font(.caption2.weight(.semibold))
-          .foregroundStyle(.tertiary)
+          .foregroundStyle(Theme.tertiaryText)
       }
       .padding(.horizontal, 16)
       .frame(maxWidth: .infinity, minHeight: height, maxHeight: height, alignment: .leading)
-      .background(Color(uiColor: .secondarySystemBackground))
-      .overlay(alignment: .top) { Divider() }
+      .background(Theme.surface)
+      .overlay(alignment: .top) { Divider().overlay(Theme.border) }
     }
     .buttonStyle(.plain)
     .accessibilityLabel("Switch to Assistant")

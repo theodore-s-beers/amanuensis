@@ -4,8 +4,16 @@ import SwiftUI
 struct AmanuensisApp: App {
   @StateObject private var store = EditorStore()
 
+  init() {
+    Theme.configureAppearance()
+  }
+
   var body: some Scene {
-    WindowGroup { Workspace(store: store) }
+    WindowGroup {
+      Workspace(store: store)
+        .tint(Theme.accent)
+        .preferredColorScheme(.light)
+    }
   }
 }
 

@@ -57,12 +57,12 @@ struct ProposalCard: View {
             : "\(proposal.edits.count) proposed edits"
         )
         .font(.caption.weight(.semibold))
-        .foregroundStyle(.primary)
+        .foregroundStyle(Theme.primaryText)
 
         if let added = cardSummary?.addedLines, let removed = cardSummary?.removedLines {
           Text("+\(added) −\(removed)")
             .font(.caption2.monospacedDigit())
-            .foregroundStyle(.secondary)
+            .foregroundStyle(Theme.secondaryText)
         }
 
         Spacer(minLength: 4)
@@ -74,7 +74,7 @@ struct ProposalCard: View {
 
       Text(cardSummary?.snippet ?? " ")
         .font(.subheadline)
-        .foregroundStyle(.secondary)
+        .foregroundStyle(Theme.secondaryText)
         .lineLimit(2, reservesSpace: true)
         .accessibilityHidden(cardSummary == nil)
 
@@ -109,10 +109,10 @@ struct ProposalCard: View {
     }
     .padding(10)
     .frame(maxWidth: .infinity, alignment: .leading)
-    .background(Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 10))
+    .background(Theme.surface, in: RoundedRectangle(cornerRadius: 10))
     .overlay(
       RoundedRectangle(cornerRadius: 10)
-        .strokeBorder(Color.secondary.opacity(0.18), lineWidth: 1)
+        .strokeBorder(Theme.border, lineWidth: 1)
     )
     // Compute immutable proposal diff line counts and snippet once per proposal message.
     .task(id: messageID) {
@@ -171,13 +171,13 @@ struct ProposalCard: View {
   private func statusBadge(for status: ProposalPreview.Status) -> some View {
     switch status {
     case .ready:
-      HistoryBadge(title: "Ready", color: .accentColor)
+      HistoryBadge(title: "Ready", color: Theme.accent)
     case .applied:
-      HistoryBadge(title: "Applied", color: .green)
+      HistoryBadge(title: "Applied", color: Theme.green)
     case .appliedEarlier:
-      HistoryBadge(title: "Applied earlier", color: .secondary)
+      HistoryBadge(title: "Applied earlier", color: Theme.secondaryText)
     case .outdated:
-      HistoryBadge(title: "Outdated", color: .orange)
+      HistoryBadge(title: "Outdated", color: Theme.orange)
     }
   }
 }
@@ -235,7 +235,7 @@ struct ProposalPreviewSheet: View {
         .pickerStyle(.segmented)
         .padding(.horizontal)
         .padding(.bottom, 10)
-        Divider()
+        Divider().overlay(Theme.border)
 
         if let loadError {
           ContentUnavailableView(
@@ -248,7 +248,7 @@ struct ProposalPreviewSheet: View {
               if resolvedStatus == .outdated {
                 Text("The document has changed since this proposal was prepared.")
                   .font(.caption)
-                  .foregroundStyle(.orange)
+                  .foregroundStyle(Theme.orange)
                   .padding(.horizontal)
                   .padding(.top, 10)
               }
@@ -259,7 +259,7 @@ struct ProposalPreviewSheet: View {
               case .proposedText:
                 Text(content.proposedText.isEmpty ? "Empty document" : content.proposedText)
                   .font(.body)
-                  .foregroundStyle(content.proposedText.isEmpty ? .secondary : .primary)
+                  .foregroundStyle(content.proposedText.isEmpty ? Theme.secondaryText : Theme.primaryText)
                   .textSelection(.enabled)
                   .frame(maxWidth: .infinity, alignment: .leading)
                   .padding()
@@ -271,8 +271,10 @@ struct ProposalPreviewSheet: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
       }
+      .background(Theme.background.ignoresSafeArea())
       .navigationTitle(proposal.edits.count == 1 ? "Proposed edit" : "Proposed edits")
       .navigationBarTitleDisplayMode(.inline)
+      .solarizedNavigationBar()
       .toolbar {
         ToolbarItem(placement: .topBarTrailing) {
           Button("Done") { dismiss() }
@@ -281,7 +283,7 @@ struct ProposalPreviewSheet: View {
       .safeAreaInset(edge: .bottom) {
         if content != nil {
           VStack(spacing: 0) {
-            Divider()
+            Divider().overlay(Theme.border)
             HStack {
               Button {
                 guard messageStillExists else {
@@ -304,7 +306,7 @@ struct ProposalPreviewSheet: View {
               )
             }
             .padding()
-            .background(.bar)
+            .background(Theme.surface)
           }
         }
       }
@@ -360,6 +362,7 @@ struct ProposalPreviewSheet: View {
         loadedStatus = (key, status)
       }
     }
+    .solarizedSheet()
   }
 
   private var header: some View {
@@ -370,23 +373,23 @@ struct ProposalPreviewSheet: View {
           : "\(proposal.edits.count) edits"
       )
       .font(.caption)
-      .foregroundStyle(.secondary)
+      .foregroundStyle(Theme.secondaryText)
       if let content {
         Text("· +\(content.diff.linesAdded) −\(content.diff.linesRemoved) lines")
           .font(.caption.monospacedDigit())
-          .foregroundStyle(.secondary)
+          .foregroundStyle(Theme.secondaryText)
       }
       Spacer(minLength: 4)
       if let status = resolvedStatus {
         switch status {
         case .ready:
-          HistoryBadge(title: "Ready to apply", color: .accentColor)
+          HistoryBadge(title: "Ready to apply", color: Theme.accent)
         case .applied:
-          HistoryBadge(title: "Applied", color: .green)
+          HistoryBadge(title: "Applied", color: Theme.green)
         case .appliedEarlier:
-          HistoryBadge(title: "Applied earlier", color: .secondary)
+          HistoryBadge(title: "Applied earlier", color: Theme.secondaryText)
         case .outdated:
-          HistoryBadge(title: "Outdated", color: .orange)
+          HistoryBadge(title: "Outdated", color: Theme.orange)
         }
       }
     }

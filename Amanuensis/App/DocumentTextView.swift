@@ -153,6 +153,10 @@ struct DocumentTextView: UIViewRepresentable {
     view.font = .preferredFont(forTextStyle: .body)
     view.adjustsFontForContentSizeCategory = true
     view.backgroundColor = .clear
+    view.textColor = Theme.uiPrimaryText
+    view.tintColor = Theme.uiAccent
+    view.keyboardAppearance = .light
+    view.overrideUserInterfaceStyle = .light
     view.textContainerInset = UIEdgeInsets(top: 12, left: 12, bottom: 12, right: 12)
     view.keyboardDismissMode = .interactive
     view.alwaysBounceVertical = true

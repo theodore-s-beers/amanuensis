@@ -60,15 +60,17 @@ struct HistoryView: View {
     NavigationStack {
       VStack(spacing: 0) {
         controlsBar
-        Divider()
+        Divider().overlay(Theme.border)
         if isSearching {
           searchResultsList
         } else {
           timelineList
         }
       }
+      .background(Theme.background.ignoresSafeArea())
       .navigationTitle("Revision history")
       .navigationBarTitleDisplayMode(.inline)
+      .solarizedNavigationBar()
       .searchable(
         text: $searchQuery,
         placement: .navigationBarDrawer(displayMode: .always),
@@ -150,6 +152,7 @@ struct HistoryView: View {
         }
       }
     }
+    .solarizedSheet()
   }
 
   private var controlsBar: some View {
@@ -172,8 +175,12 @@ struct HistoryView: View {
           TimelineRow(entry: entry)
         }
         .buttonStyle(.plain)
+        .listRowBackground(Theme.background)
+        .listRowSeparatorTint(Theme.border)
       }
       .listStyle(.plain)
+      .scrollContentBackground(.hidden)
+      .background(Theme.background)
     } else {
       ProgressView("Loading history…")
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -215,6 +222,8 @@ struct HistoryView: View {
                     inspectedEntry = entry
                   }
                 })
+              .listRowBackground(Theme.background)
+              .listRowSeparatorTint(Theme.border)
             }
           } header: {
             Text(
@@ -222,9 +231,11 @@ struct HistoryView: View {
                 ? "1 matching passage"
                 : "\(result.totalCount) matching passages"
             )
+            .foregroundStyle(Theme.secondaryText)
           } footer: {
             if result.truncated {
               Text("Showing top matches; refine your search query to narrow results.")
+                .foregroundStyle(Theme.secondaryText)
             }
           }
 
@@ -233,9 +244,12 @@ struct HistoryView: View {
               searchLimit += 50
             }
             .frame(maxWidth: .infinity, alignment: .center)
+            .listRowBackground(Theme.background)
           }
         }
         .listStyle(.plain)
+        .scrollContentBackground(.hidden)
+        .background(Theme.background)
       }
     } else {
       ProgressView("Searching history…")
@@ -258,28 +272,28 @@ private struct TimelineRow: View {
       HStack(spacing: 6) {
         Text(entry.displayTitle)
           .font(.subheadline.weight(.semibold))
-          .foregroundStyle(.primary)
+          .foregroundStyle(Theme.primaryText)
         Spacer(minLength: 4)
         if entry.isHead {
-          HistoryBadge(title: "Current", color: .accentColor)
+          HistoryBadge(title: "Current", color: Theme.accent)
         }
         if !entry.onCurrentBranch {
-          HistoryBadge(title: "Abandoned branch", color: .orange)
+          HistoryBadge(title: "Abandoned branch", color: Theme.orange)
         }
         if entry.isBranchPoint {
           Image(systemName: "arrow.triangle.branch")
             .font(.caption2)
-            .foregroundStyle(.secondary)
+            .foregroundStyle(Theme.secondaryText)
             .accessibilityLabel("Branch point")
         }
         Image(systemName: "chevron.right")
           .font(.caption2.weight(.semibold))
-          .foregroundStyle(.tertiary)
+          .foregroundStyle(Theme.tertiaryText)
       }
 
       Text(entry.snippet)
         .font(.subheadline)
-        .foregroundStyle(entry.isRoot ? .secondary : .primary)
+        .foregroundStyle(entry.isRoot ? Theme.secondaryText : Theme.primaryText)
         .lineLimit(2)
 
       HStack(spacing: 6) {
@@ -289,7 +303,7 @@ private struct TimelineRow: View {
         }
       }
       .font(.caption)
-      .foregroundStyle(.secondary)
+      .foregroundStyle(Theme.secondaryText)
     }
     .padding(.vertical, 2)
     .contentShape(Rectangle())
@@ -306,21 +320,22 @@ private struct SearchMatchRow: View {
     VStack(alignment: .leading, spacing: 8) {
       Text(HistoryView.cleanedPassageText(match.text))
         .font(.body)
+        .foregroundStyle(Theme.primaryText)
         .lineLimit(4)
         .textSelection(.enabled)
 
       HStack(spacing: 6) {
         if match.inCurrentDocument {
-          HistoryBadge(title: "In current draft", color: .accentColor)
+          HistoryBadge(title: "In current draft", color: Theme.accent)
         } else if let deletedDate = match.deletedDate {
           HistoryBadge(
             title: "Deleted \(deletedDate.formatted(date: .abbreviated, time: .shortened))",
-            color: .red)
+            color: Theme.red)
         } else {
-          HistoryBadge(title: "Earlier version", color: .secondary)
+          HistoryBadge(title: "Earlier version", color: Theme.secondaryText)
         }
         if !match.onCurrentBranch {
-          HistoryBadge(title: "Abandoned branch", color: .orange)
+          HistoryBadge(title: "Abandoned branch", color: Theme.orange)
         }
         Spacer(minLength: 4)
         Text(
@@ -329,7 +344,7 @@ private struct SearchMatchRow: View {
             : "Lines \(match.startLine)–\(match.endLine)"
         )
         .font(.caption)
-        .foregroundStyle(.secondary)
+        .foregroundStyle(Theme.secondaryText)
       }
 
       HStack(spacing: 12) {
@@ -485,7 +500,7 @@ private struct RevisionDetailView: View {
             case .fullText:
               Text(loaded.targetText.isEmpty ? "Empty document" : loaded.targetText)
                 .font(.body)
-                .foregroundStyle(loaded.targetText.isEmpty ? .secondary : .primary)
+                .foregroundStyle(loaded.targetText.isEmpty ? Theme.secondaryText : Theme.primaryText)
                 .textSelection(.enabled)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding()
@@ -497,12 +512,14 @@ private struct RevisionDetailView: View {
           .frame(maxWidth: .infinity, maxHeight: .infinity)
       }
     }
+    .background(Theme.background.ignoresSafeArea())
     .navigationTitle(entry.displayTitle)
     .navigationBarTitleDisplayMode(.inline)
+    .solarizedNavigationBar()
     .safeAreaInset(edge: .bottom) {
       if let loaded {
         VStack(spacing: 0) {
-          Divider()
+          Divider().overlay(Theme.border)
           HStack(spacing: 12) {
             Button {
               UIPasteboard.general.string = loaded.targetText
@@ -530,7 +547,7 @@ private struct RevisionDetailView: View {
             .disabled(!loadedMatchesCurrentStore || loaded.diffVsCurrent.identical || store.locked)
           }
           .padding()
-          .background(.bar)
+          .background(Theme.surface)
         }
       }
     }
@@ -580,21 +597,21 @@ private struct RevisionDetailView: View {
       HStack(spacing: 6) {
         Text(entry.endDate.formatted(date: .abbreviated, time: .shortened))
           .font(.caption)
-          .foregroundStyle(.secondary)
+          .foregroundStyle(Theme.secondaryText)
         if entry.revisionCount > 1 {
           Text("· \(entry.revisionCount) edits")
             .font(.caption)
-            .foregroundStyle(.secondary)
+            .foregroundStyle(Theme.secondaryText)
         }
         Spacer(minLength: 4)
         if isCurrentHead {
-          HistoryBadge(title: "Current", color: .accentColor)
+          HistoryBadge(title: "Current", color: Theme.accent)
         }
         if !resolvedOnCurrentBranch {
-          HistoryBadge(title: "Abandoned branch", color: .orange)
+          HistoryBadge(title: "Abandoned branch", color: Theme.orange)
         }
         if resolvedIsBranchPoint {
-          HistoryBadge(title: "Branch point", color: .secondary)
+          HistoryBadge(title: "Branch point", color: Theme.secondaryText)
         }
       }
     }
@@ -624,7 +641,7 @@ private struct RevisionDetailView: View {
       VStack(alignment: .leading, spacing: 0) {
         Text(summary)
           .font(.caption)
-          .foregroundStyle(.secondary)
+          .foregroundStyle(Theme.secondaryText)
           .padding(.horizontal)
           .padding(.top, 10)
           .padding(.bottom, 8)
@@ -647,16 +664,16 @@ struct DiffLineRow: View {
     case .hunkHeader:
       Text(line.text)
         .font(.caption.monospaced())
-        .foregroundStyle(.secondary)
+        .foregroundStyle(Theme.secondaryText)
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(.horizontal, 12)
         .padding(.vertical, 4)
-        .background(Color.secondary.opacity(0.08))
+        .background(Theme.surface)
     case .context, .removed, .added:
       HStack(alignment: .firstTextBaseline, spacing: 8) {
         Text(lineNumberLabel)
           .font(.caption2.monospacedDigit())
-          .foregroundStyle(.secondary)
+          .foregroundStyle(Theme.secondaryText)
           .frame(width: 30, alignment: .trailing)
         Text(marker)
           .font(.callout.monospaced().weight(.semibold))
@@ -664,16 +681,16 @@ struct DiffLineRow: View {
           .frame(width: 12, alignment: .center)
         Text(displayText)
           .font(.callout)
-          .foregroundStyle(.primary)
+          .foregroundStyle(Theme.primaryText)
           .textSelection(.enabled)
           .frame(maxWidth: .infinity, alignment: .leading)
         if hasCarriageReturn {
           Text("CRLF")
             .font(.caption2.monospaced())
-            .foregroundStyle(.secondary)
+            .foregroundStyle(Theme.secondaryText)
             .padding(.horizontal, 4)
             .padding(.vertical, 1)
-            .background(Color.secondary.opacity(0.14), in: RoundedRectangle(cornerRadius: 3))
+            .background(Theme.surface, in: RoundedRectangle(cornerRadius: 3))
         }
       }
       .padding(.horizontal, 10)
@@ -702,16 +719,16 @@ struct DiffLineRow: View {
 
   private var markerColor: Color {
     switch line.kind {
-    case .added: return .green
-    case .removed: return .red
-    case .context, .hunkHeader: return .secondary
+    case .added: return Theme.green
+    case .removed: return Theme.red
+    case .context, .hunkHeader: return Theme.secondaryText
     }
   }
 
   private var rowBackground: Color {
     switch line.kind {
-    case .added: return Color.green.opacity(0.14)
-    case .removed: return Color.red.opacity(0.14)
+    case .added: return Theme.green.opacity(0.14)
+    case .removed: return Theme.red.opacity(0.14)
     case .context, .hunkHeader: return .clear
     }
   }
