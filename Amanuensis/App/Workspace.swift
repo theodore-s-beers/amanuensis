@@ -342,12 +342,24 @@ struct Workspace: View {
               }
               ForEach(store.book.messages) { message in
                 VStack(alignment: .leading, spacing: 4) {
-                  Text(message.fromWriter ? "You" : "Assistant")
-                    .font(.caption.bold())
-                    .foregroundStyle(Theme.secondaryText)
-                  Text(message.text)
-                    .foregroundStyle(Theme.primaryText)
-                    .textSelection(.enabled)
+                  HStack(alignment: .center, spacing: 6) {
+                    Text(message.fromWriter ? "You" : "Assistant")
+                      .font(.caption.bold())
+                      .foregroundStyle(Theme.secondaryText)
+                    Spacer()
+                    if !message.fromWriter && !message.text.isEmpty {
+                      CopyTextButton(
+                        text: message.text,
+                        accessibilityLabel: "Copy assistant message")
+                    }
+                  }
+                  if message.fromWriter {
+                    Text(message.text)
+                      .foregroundStyle(Theme.primaryText)
+                      .textSelection(.enabled)
+                  } else {
+                    MarkdownMessageView(text: message.text).equatable()
+                  }
                   if let proposal = message.proposal {
                     ProposalCard(
                       store: store,
@@ -538,7 +550,14 @@ struct Workspace: View {
           if hasReadyProposal {
             HistoryBadge(title: "Proposal ready", color: Theme.accent)
           } else if let lastMessage {
-            Text(Self.compactPreview(lastMessage.text, fallback: "Ask or recover…"))
+            let preview =
+              lastMessage.fromWriter
+              ? Self.compactPreview(lastMessage.text, fallback: "Ask or recover…")
+              : {
+                let plain = MarkdownBlocks.plainTextPreview(lastMessage.text, maxCharacters: 80)
+                return plain.isEmpty ? "Ask or recover…" : plain
+              }()
+            Text(preview)
               .font(.caption)
               .foregroundStyle(Theme.secondaryText)
               .lineLimit(1)
@@ -634,6 +653,12 @@ private struct PageSwipe: UIGestureRecognizerRepresentable {
       var current: UIView? = touch.view
       while let view = current {
         if view is UIControl { return false }
+        if let scroll = view as? UIScrollView,
+          scroll.isScrollEnabled,
+          scroll.contentSize.width > scroll.bounds.width + 1
+        {
+          return false
+        }
         let name = NSStringFromClass(type(of: view))
         if name.contains("Grabber") || name.contains("Handle") || name.contains("Loupe") {
           return false
