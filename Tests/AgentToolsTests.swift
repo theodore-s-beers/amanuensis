@@ -1142,4 +1142,216 @@ struct AgentToolsTests {
       #expect(error.message.contains("Tools not supported for this model"))
     }
   }
+
+  @Test func testGeminiProviderEndpointThoughtSignatureAndErrors() async throws {
+    var book = Notebook()
+    _ = try book.commit([.between("", "Draft text")], base: book.head, origin: .writer)
+    book.messages.append(Message(fromWriter: true, text: "Check my selection"))
+
+    actor GeminiMockServer {
+      var turn = 0
+      var seenURL: URL?
+      var seenAuth: String?
+      var echoedThoughtSignature = false
+      var toolMessageHasName = false
+
+      func next(for request: URLRequest) throws -> (Data, URLResponse) {
+        turn += 1
+        seenURL = request.url
+        seenAuth = request.value(forHTTPHeaderField: "Authorization")
+
+        let body = try JSONSerialization.jsonObject(with: request.httpBody ?? Data()) as? [String: Any]
+        let messages = body?["messages"] as? [[String: Any]] ?? []
+
+        let json: String
+        if turn == 1 {
+          json = """
+            {
+              "choices": [{
+                "message": {
+                  "role": "assistant",
+                  "content": null,
+                  "tool_calls": [{
+                    "id": "call_gemini_1",
+                    "type": "function",
+                    "function": {"name": "get_selection", "arguments": "{}"},
+                    "extra_content": {"google": {"thought_signature": "sig-abc-123"}}
+                  }]
+                }
+              }]
+            }
+            """
+        } else {
+          if let assistant = messages.first(where: { ($0["role"] as? String) == "assistant" }),
+            let calls = assistant["tool_calls"] as? [[String: Any]],
+            let extra = calls.first?["extra_content"] as? [String: Any],
+            let google = extra["google"] as? [String: Any],
+            (google["thought_signature"] as? String) == "sig-abc-123"
+          {
+            echoedThoughtSignature = true
+          }
+          if let toolMsg = messages.first(where: { ($0["role"] as? String) == "tool" }),
+            (toolMsg["tool_call_id"] as? String) == "call_gemini_1",
+            (toolMsg["name"] as? String) == "get_selection"
+          {
+            toolMessageHasName = true
+          }
+          json = """
+            {
+              "choices": [{
+                "message": {
+                  "role": "assistant",
+                  "content": "You currently have no text selected."
+                }
+              }]
+            }
+            """
+        }
+        let http = HTTPURLResponse(
+          url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+        return (Data(json.utf8), http)
+      }
+    }
+
+    let server = GeminiMockServer()
+    let client = AssistantClient(
+      provider: .gemini,
+      model: "gemini-2.5-flash",
+      key: "AIza-test-key",
+      transport: { req in try await server.next(for: req) })
+
+    let reply = try await client.reply(in: book, selection: NSRange(location: 0, length: 0))
+    #expect(reply.text == "You currently have no text selected.")
+    #expect(
+      await server.seenURL?.absoluteString
+        == "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions")
+    #expect(await server.seenAuth == "Bearer AIza-test-key")
+    #expect(await server.echoedThoughtSignature)
+    #expect(await server.toolMessageHasName)
+
+    // Gemini often wraps error responses in a JSON array: [{"error": {"message": "..."}}].
+    let errorClient = AssistantClient(
+      provider: .gemini,
+      model: "gemini-nonexistent",
+      key: "AIza-test-key",
+      transport: { req in
+        let http = HTTPURLResponse(
+          url: req.url!, statusCode: 404, httpVersion: nil, headerFields: nil)!
+        let body =
+          "[{\"error\":{\"code\":404,\"message\":\"models/gemini-nonexistent is not found\"}}]"
+        return (Data(body.utf8), http)
+      })
+    do {
+      _ = try await errorClient.reply(in: book, selection: NSRange(location: 0, length: 0))
+      Issue.record("Expected Gemini error")
+    } catch let error as AssistantClient.Failure {
+      #expect(error.message.contains("Google Gemini returned HTTP 404"))
+      #expect(error.message.contains("models/gemini-nonexistent is not found"))
+    }
+
+    // Gemini tolerates an ID-less tool call (correlating via tool name) and preserves assistant name.
+    actor IDLessGeminiServer {
+      var turn = 0
+      var echoedAssistantName = false
+      var toolMessageHasNameWithoutID = false
+
+      func next(for request: URLRequest) throws -> (Data, URLResponse) {
+        turn += 1
+        let body = try JSONSerialization.jsonObject(with: request.httpBody ?? Data()) as? [String: Any]
+        let messages = body?["messages"] as? [[String: Any]] ?? []
+        let json: String
+        if turn == 1 {
+          json = """
+            {
+              "choices": [{
+                "message": {
+                  "role": "assistant",
+                  "name": "editor_helper",
+                  "content": null,
+                  "tool_calls": [{
+                    "type": "function",
+                    "function": {"name": "get_selection", "arguments": "{}"}
+                  }]
+                }
+              }]
+            }
+            """
+        } else {
+          if let assistant = messages.first(where: { ($0["role"] as? String) == "assistant" }),
+            (assistant["name"] as? String) == "editor_helper"
+          {
+            echoedAssistantName = true
+          }
+          if let toolMsg = messages.first(where: { ($0["role"] as? String) == "tool" }),
+            (toolMsg["name"] as? String) == "get_selection",
+            toolMsg["tool_call_id"] == nil
+          {
+            toolMessageHasNameWithoutID = true
+          }
+          json = """
+            {
+              "choices": [{
+                "message": {
+                  "role": "assistant",
+                  "content": "Done without ID."
+                }
+              }]
+            }
+            """
+        }
+        let http = HTTPURLResponse(
+          url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+        return (Data(json.utf8), http)
+      }
+    }
+
+    let idLessServer = IDLessGeminiServer()
+    let idLessGemini = AssistantClient(
+      provider: .gemini,
+      model: "gemini-test",
+      key: "AIza-test-key",
+      transport: { req in try await idLessServer.next(for: req) })
+    let idLessReply = try await idLessGemini.reply(in: book, selection: NSRange(location: 0, length: 0))
+    #expect(idLessReply.text == "Done without ID.")
+    #expect(await idLessServer.echoedAssistantName)
+    #expect(await idLessServer.toolMessageHasNameWithoutID)
+
+    // Non-Gemini providers reject tool calls missing an ID before executing any tools.
+    actor CountingOpenAIServer {
+      var requests = 0
+      func next(for request: URLRequest) -> (Data, URLResponse) {
+        requests += 1
+        let json = """
+          {
+            "choices": [{
+              "message": {
+                "role": "assistant",
+                "content": null,
+                "tool_calls": [{
+                  "type": "function",
+                  "function": {"name": "get_selection", "arguments": "{}"}
+                }]
+              }
+            }]
+          }
+          """
+        let http = HTTPURLResponse(
+          url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+        return (Data(json.utf8), http)
+      }
+    }
+
+    let openAIServer = CountingOpenAIServer()
+    let strictOpenAI = AssistantClient(
+      provider: .openAI,
+      model: "gpt-test",
+      key: "sk-test",
+      transport: { req in await openAIServer.next(for: req) })
+    do {
+      _ = try await strictOpenAI.reply(in: book, selection: NSRange(location: 0, length: 0))
+      Issue.record("Expected OpenAI to reject missing tool_call id")
+    } catch is AssistantClient.Failure {
+      #expect(await openAIServer.requests == 1)
+    }
+  }
 }

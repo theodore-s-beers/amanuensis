@@ -2,6 +2,7 @@ import Foundation
 
 enum Provider: String, CaseIterable, Sendable {
   case openAI = "OpenAI"
+  case gemini = "Google Gemini"
   case openRouter = "OpenRouter"
   case openCode = "OpenCode"
 
@@ -9,6 +10,7 @@ enum Provider: String, CaseIterable, Sendable {
     let base: String
     switch self {
     case .openAI: base = "https://api.openai.com/v1"
+    case .gemini: base = "https://generativelanguage.googleapis.com/v1beta/openai"
     case .openRouter: base = "https://openrouter.ai/api/v1"
     case .openCode: base = "https://opencode.ai/inference/openai/v1"
     }
@@ -61,7 +63,7 @@ struct AssistantClient: Sendable {
       let arguments: String
     }
 
-    let id: String
+    let id: String?
     let type: String?
     let function: FunctionCall
     let extraFields: [String: JSONValue]
@@ -73,7 +75,10 @@ struct AssistantClient: Sendable {
       init?(intValue: Int) { nil }
     }
 
-    init(id: String, type: String? = "function", function: FunctionCall, extraFields: [String: JSONValue] = [:]) {
+    init(
+      id: String?, type: String? = "function", function: FunctionCall,
+      extraFields: [String: JSONValue] = [:]
+    ) {
       self.id = id
       self.type = type
       self.function = function
@@ -82,7 +87,7 @@ struct AssistantClient: Sendable {
 
     init(from decoder: Decoder) throws {
       let container = try decoder.container(keyedBy: DynamicKey.self)
-      id = try container.decode(String.self, forKey: DynamicKey(stringValue: "id")!)
+      id = try container.decodeIfPresent(String.self, forKey: DynamicKey(stringValue: "id")!)
       type = try container.decodeIfPresent(String.self, forKey: DynamicKey(stringValue: "type")!)
       function = try container.decode(
         FunctionCall.self, forKey: DynamicKey(stringValue: "function")!)
@@ -98,7 +103,9 @@ struct AssistantClient: Sendable {
 
     func encode(to encoder: Encoder) throws {
       var container = encoder.container(keyedBy: DynamicKey.self)
-      try container.encode(id, forKey: DynamicKey(stringValue: "id")!)
+      if let id {
+        try container.encode(id, forKey: DynamicKey(stringValue: "id")!)
+      }
       try container.encode(type ?? "function", forKey: DynamicKey(stringValue: "type")!)
       try container.encode(function, forKey: DynamicKey(stringValue: "function")!)
       for (key, value) in extraFields {
@@ -114,6 +121,7 @@ struct AssistantClient: Sendable {
     let content: String?
     let toolCalls: [ToolCall]?
     let toolCallID: String?
+    let name: String?
     let extraFields: [String: JSONValue]
 
     private struct DynamicKey: CodingKey {
@@ -123,19 +131,23 @@ struct AssistantClient: Sendable {
       init?(intValue: Int) { nil }
     }
 
-    private static let knownKeys: Set<String> = ["role", "content", "tool_calls", "tool_call_id"]
+    private static let knownKeys: Set<String> = [
+      "role", "content", "tool_calls", "tool_call_id", "name",
+    ]
 
     init(
       role: String,
       content: String?,
       toolCalls: [ToolCall]? = nil,
       toolCallID: String? = nil,
+      name: String? = nil,
       extraFields: [String: JSONValue] = [:]
     ) {
       self.role = role
       self.content = content
       self.toolCalls = toolCalls
       self.toolCallID = toolCallID
+      self.name = name
       self.extraFields = extraFields
     }
 
@@ -148,6 +160,7 @@ struct AssistantClient: Sendable {
         [ToolCall].self, forKey: DynamicKey(stringValue: "tool_calls")!)
       toolCallID = try container.decodeIfPresent(
         String.self, forKey: DynamicKey(stringValue: "tool_call_id")!)
+      name = try container.decodeIfPresent(String.self, forKey: DynamicKey(stringValue: "name")!)
       var extras: [String: JSONValue] = [:]
       for key in container.allKeys where !Self.knownKeys.contains(key.stringValue) {
         if let value = try? container.decode(JSONValue.self, forKey: key) {
@@ -170,6 +183,9 @@ struct AssistantClient: Sendable {
       }
       if let toolCallID {
         try container.encode(toolCallID, forKey: DynamicKey(stringValue: "tool_call_id")!)
+      }
+      if let name {
+        try container.encode(name, forKey: DynamicKey(stringValue: "name")!)
       }
       for (key, value) in extraFields {
         if let codingKey = DynamicKey(stringValue: key) {
@@ -256,11 +272,15 @@ struct AssistantClient: Sendable {
       try Task.checkCancellation()
 
       if let calls = assistantMessage.toolCalls, !calls.isEmpty {
+        if provider != .gemini, !calls.allSatisfy({ !($0.id ?? "").isEmpty }) {
+          throw Failure(message: "Could not read the provider's response.")
+        }
         turns.append(
           ChatMessage(
             role: "assistant",
             content: assistantMessage.content,
             toolCalls: calls,
+            name: assistantMessage.name,
             extraFields: assistantMessage.extraFields))
         for call in calls {
           try Task.checkCancellation()
@@ -271,7 +291,12 @@ struct AssistantClient: Sendable {
             name: call.function.name,
             argumentsJSON: call.function.arguments)
           try Task.checkCancellation()
-          turns.append(ChatMessage(role: "tool", content: result, toolCallID: call.id))
+          turns.append(
+            ChatMessage(
+              role: "tool",
+              content: result,
+              toolCallID: call.id,
+              name: provider == .gemini ? call.function.name : nil))
         }
         continue
       }
@@ -378,7 +403,10 @@ struct AssistantClient: Sendable {
     try Task.checkCancellation()
     guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
       let status = (response as? HTTPURLResponse)?.statusCode ?? 0
-      if let detail = (try? JSONDecoder().decode(ErrorBody.self, from: data))?.message,
+      let decodedError =
+        (try? JSONDecoder().decode(ErrorBody.self, from: data))?.message
+        ?? (try? JSONDecoder().decode([ErrorBody].self, from: data))?.first?.message
+      if let detail = decodedError,
         !detail.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
       {
         let trimmed = String(detail.trimmingCharacters(in: .whitespacesAndNewlines).prefix(240))
