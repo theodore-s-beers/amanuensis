@@ -295,6 +295,7 @@ struct Workspace: View {
       DocumentTextView(
         text: store.book.text,
         revision: store.book.head,
+        liveRevision: { store.book.head },
         isEditable: !store.locked,
         isFocused: $editor.documentFocused,
         controller: editor,
@@ -634,7 +635,7 @@ private struct PageSwipe: UIGestureRecognizerRepresentable {
       while let view = current {
         if view is UIControl { return false }
         let name = NSStringFromClass(type(of: view))
-        if name.contains("Selection") || name.contains("Grabber") || name.contains("Loupe") {
+        if name.contains("Grabber") || name.contains("Handle") || name.contains("Loupe") {
           return false
         }
         current = view.superview

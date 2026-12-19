@@ -130,6 +130,7 @@ final class DocumentEditorController: ObservableObject {
 struct DocumentTextView: UIViewRepresentable {
   let text: String
   let revision: UUID
+  let liveRevision: () -> UUID
   let isEditable: Bool
   @Binding var isFocused: Bool
   let controller: DocumentEditorController
@@ -213,6 +214,9 @@ struct DocumentTextView: UIViewRepresentable {
         }
       }
     }
+
+    // A queued SwiftUI update may predate a keystroke UIKit has already committed.
+    guard liveRevision() == revision else { return }
 
     let externalRevisionChanged = revision != coordinator.lastSyncedRevision
     let currentViewText = textView.text ?? ""

@@ -179,6 +179,103 @@ final class EditorIntegrationTests: XCTestCase {
     XCTAssertEqual(fixture.textView.text, "greetings ")
   }
 
+  func testStaleSwiftUIUpdateDoesNotOverwriteNewerTyping() throws {
+    @MainActor
+    final class SnapshotBox: ObservableObject {
+      @Published var text: String
+      @Published var revision: UUID
+      @Published var tick = 0
+      init(text: String, revision: UUID) {
+        self.text = text
+        self.revision = revision
+      }
+    }
+
+    struct StaleSnapshotHost: View {
+      @ObservedObject var box: SnapshotBox
+      @ObservedObject var store: EditorStore
+      @ObservedObject var controller: DocumentEditorController
+      var body: some View {
+        let _ = box.tick
+        DocumentTextView(
+          text: box.text,
+          revision: box.revision,
+          liveRevision: { store.book.head },
+          isEditable: true,
+          isFocused: $controller.documentFocused,
+          controller: controller,
+          pendingCursor: controller.pendingCursor,
+          appliedHighlight: controller.appliedHighlight,
+          isVisible: true,
+          onCommit: { base, editHint, resultingText, postCaretUTF8, preCaretUTF8 in
+            controller.commitEditorChange(
+              in: store,
+              base: base,
+              editHint: editHint,
+              resultingText: resultingText,
+              postCaretUTF8: postCaretUTF8,
+              preCaretUTF8: preCaretUTF8)
+          },
+          onSelectionChange: { revision, range in
+            controller.updateSelection(in: store, revision: revision, range: range)
+          },
+          onUndo: { controller.performUndo(in: store) },
+          onRedo: { controller.performRedo(in: store) }
+        )
+      }
+    }
+
+    let store = fixture.store
+    let controller = DocumentEditorController()
+    let box = SnapshotBox(text: store.book.text, revision: store.book.head)
+    let mounted = try EditorFixture.mount(
+      StaleSnapshotHost(box: box, store: store, controller: controller), levelOffset: 2)
+    defer {
+      mounted.textView.resignFirstResponder()
+      EditorFixture.unmount(mounted.window)
+    }
+
+    let textView = mounted.textView
+    controller.documentFocused = true
+    textView.becomeFirstResponder()
+    EditorFixture.settle(mounted.window)
+
+    // Type "Q" (rev1), then "m" (rev2) before SwiftUI delivers rev1.
+    textView.insertText("Q")
+    let rev1 = store.book.head
+    XCTAssertEqual(store.book.text, "Q")
+
+    textView.insertText("m")
+    XCTAssertEqual(store.book.text, "Qm")
+    XCTAssertEqual(textView.selectedRange, NSRange(location: 2, length: 0))
+
+    // Force SwiftUI to deliver the stale rev1 snapshot while the store is already at rev2.
+    box.text = "Q"
+    box.revision = rev1
+    box.tick += 1
+    EditorFixture.settle(mounted.window)
+
+    XCTAssertEqual(textView.text, "Qm")
+    XCTAssertEqual(textView.selectedRange, NSRange(location: 2, length: 0))
+
+    // Subsequent typing must continue in order without displacing the caret or dropping chars.
+    textView.insertText("a")
+    XCTAssertEqual(store.book.text, "Qma")
+    XCTAssertEqual(textView.text, "Qma")
+    XCTAssertEqual(textView.selectedRange, NSRange(location: 3, length: 0))
+
+    // When a snapshot matches the live revision (e.g. after undo), updateUIView still syncs.
+    XCTAssertNotNil(store.undo())
+    let undoneText = store.book.text
+    XCTAssertNotEqual(undoneText, "Qma")
+    box.text = undoneText
+    box.revision = store.book.head
+    box.tick += 1
+    EditorFixture.settle(mounted.window)
+
+    XCTAssertEqual(textView.text, undoneText)
+  }
+
   // MARK: - 5. Unicode grapheme safety & editor/assistant selection agreement
 
   func testUnicodeRestoreAndCaretSelectionAgreement() throws {
@@ -448,47 +545,67 @@ private final class EditorFixture {
     XCTAssertFalse(store.locked, "Store failed to open test database: \(store.error ?? "unknown")")
 
     controller = DocumentEditorController()
-    hostController = UIHostingController(rootView: Workspace(store: store, editor: controller))
-    if let scene = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }).first {
-      window = UIWindow(windowScene: scene)
-    } else {
-      window = UIWindow(frame: CGRect(x: 0, y: 0, width: 390, height: 844))
-    }
-    window.frame = CGRect(x: 0, y: 0, width: 390, height: 844)
-    window.windowLevel = .normal + 1
-    window.rootViewController = hostController
-    window.makeKeyAndVisible()
-
-    var found: UITextView?
-    for _ in 0..<25 {
-      window.layoutIfNeeded()
-      RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.015))
-      if let view = Self.findDocumentTextView(in: hostController.view) {
-        found = view
-        break
-      }
-    }
-    guard let textView = found else {
-      throw NSError(
-        domain: "EditorFixture",
-        code: 1,
-        userInfo: [NSLocalizedDescriptionKey: "Could not locate DocumentTextView in Workspace"])
-    }
-    self.textView = textView
+    let mounted = try Self.mount(Workspace(store: store, editor: controller))
+    window = mounted.window
+    hostController = mounted.host
+    textView = mounted.textView
     settle()
   }
 
   func detach() -> URL {
     store.error = nil
     textView.resignFirstResponder()
-    window.isHidden = true
-    window.rootViewController = nil
-    settle(ticks: 2)
+    Self.unmount(window)
     store.close()
     return directory
   }
 
   func settle(ticks: Int = 5) {
+    Self.settle(window, ticks: ticks)
+  }
+
+  static func mount<V: View>(
+    _ rootView: V,
+    levelOffset: CGFloat = 1
+  ) throws -> (window: UIWindow, host: UIHostingController<V>, textView: UITextView) {
+    let host = UIHostingController(rootView: rootView)
+    let window: UIWindow
+    if let scene = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }).first {
+      window = UIWindow(windowScene: scene)
+    } else {
+      window = UIWindow(frame: CGRect(x: 0, y: 0, width: 390, height: 844))
+    }
+    window.frame = CGRect(x: 0, y: 0, width: 390, height: 844)
+    window.windowLevel = .normal + levelOffset
+    window.rootViewController = host
+    window.makeKeyAndVisible()
+
+    var found: UITextView?
+    for _ in 0..<25 {
+      window.layoutIfNeeded()
+      RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.015))
+      if let view = findDocumentTextView(in: host.view) {
+        found = view
+        break
+      }
+    }
+    guard let textView = found else {
+      unmount(window)
+      throw NSError(
+        domain: "EditorFixture",
+        code: 1,
+        userInfo: [NSLocalizedDescriptionKey: "Could not locate DocumentTextView in mounted view"])
+    }
+    return (window, host, textView)
+  }
+
+  static func unmount(_ window: UIWindow) {
+    window.isHidden = true
+    window.rootViewController = nil
+    settle(window, ticks: 2)
+  }
+
+  static func settle(_ window: UIWindow, ticks: Int = 5) {
     for _ in 0..<ticks {
       window.layoutIfNeeded()
       RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.015))
