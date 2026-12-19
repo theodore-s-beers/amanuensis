@@ -123,7 +123,7 @@ struct Workspace: View {
           .background(Theme.background)
           .overlay(alignment: .top) {
             if page == .split && !isAssistantPeek && focus != .assistant {
-              Divider().overlay(Theme.border)
+              Rectangle().fill(Theme.border).frame(height: 1)
             }
           }
           .clipped()
@@ -159,7 +159,14 @@ struct Workspace: View {
             editor.performRedo(in: store)
           }.disabled(!store.canRedo)
         }
-        ToolbarItem(placement: .topBarTrailing) {
+        ToolbarItemGroup(placement: .topBarTrailing) {
+          if editor.documentFocused || assistantFocused {
+            Button("Done") {
+              editor.documentFocused = false
+              assistantFocused = false
+            }
+            .fontWeight(.semibold)
+          }
           Menu {
             Picker("Workspace view", selection: Binding(get: { page }, set: show)) {
               ForEach(Page.allCases, id: \.self) { Text($0.rawValue).tag($0) }
@@ -185,13 +192,6 @@ struct Workspace: View {
               .disabled(sending)
           } label: {
             Image(systemName: "ellipsis.circle").accessibilityLabel("Document options")
-          }
-        }
-        ToolbarItemGroup(placement: .keyboard) {
-          Spacer()
-          Button("Done") {
-            editor.documentFocused = false
-            assistantFocused = false
           }
         }
       }
@@ -246,6 +246,7 @@ struct Workspace: View {
   }
 
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
+  @Environment(\.verticalSizeClass) private var verticalSizeClass
 
   private func show(_ next: Page) {
     if next == .document {
@@ -285,7 +286,11 @@ struct Workspace: View {
   private func documentPane(isActive: Bool, isVisible: Bool) -> some View {
     VStack(spacing: 0) {
       if page == .split {
-        paneHeader(title: "Document", isActive: isActive)
+        if isActive && verticalSizeClass == .compact {
+          Rectangle().fill(Theme.accent).frame(height: 2)
+        } else {
+          paneHeader(title: "Document", isActive: isActive)
+        }
       }
       DocumentTextView(
         text: store.book.text,
@@ -320,7 +325,11 @@ struct Workspace: View {
   private func conversationPane(isActive: Bool, isVisible: Bool) -> some View {
     VStack(spacing: 0) {
       if page == .split {
-        paneHeader(title: "Assistant", isActive: isActive)
+        if isActive && verticalSizeClass == .compact {
+          Rectangle().fill(Theme.accent).frame(height: 2)
+        } else {
+          paneHeader(title: "Assistant", isActive: isActive)
+        }
       }
       VStack(alignment: .leading, spacing: 8) {
         ScrollViewReader { proxy in
@@ -397,52 +406,71 @@ struct Workspace: View {
             }
           }
         }
-        if let selectedText = editor.activeSelectedText(in: store) {
-          HStack(spacing: 6) {
-            Image(systemName: "selection.pin.in.out").foregroundStyle(Theme.secondaryText)
-            Text("Selection in context (\(selectedText.count) chars)")
-              .font(.caption).foregroundStyle(Theme.secondaryText)
-            Spacer()
-            Button {
-              editor.selectedPassage = nil
-            } label: {
-              Image(systemName: "xmark.circle.fill").foregroundStyle(Theme.secondaryText)
-            }.accessibilityLabel("Clear selection context")
-          }
-        }
-        if sending {
-          HStack(spacing: 8) {
-            ProgressView().controlSize(.small)
-            Text(store.assistantStatus ?? AssistantClient.Progress.thinking.displayText)
+        let compactHorizontalComposer = verticalSizeClass == .compact
+        let composerLayout =
+          compactHorizontalComposer
+          ? AnyLayout(HStackLayout(alignment: .center, spacing: 10))
+          : AnyLayout(VStackLayout(alignment: .leading, spacing: 8))
+        composerLayout {
+          if let selectedText = editor.activeSelectedText(in: store) {
+            HStack(spacing: 6) {
+              Image(systemName: "selection.pin.in.out").foregroundStyle(Theme.secondaryText)
+              Text(
+                compactHorizontalComposer
+                  ? "\(selectedText.count) chars"
+                  : "Selection in context (\(selectedText.count) chars)"
+              )
               .font(.caption)
               .foregroundStyle(Theme.secondaryText)
               .lineLimit(1)
-            Spacer()
+              if !compactHorizontalComposer {
+                Spacer()
+              }
+              Button {
+                editor.selectedPassage = nil
+              } label: {
+                Image(systemName: "xmark.circle.fill").foregroundStyle(Theme.secondaryText)
+              }.accessibilityLabel("Clear selection context")
+            }
+            .fixedSize(horizontal: compactHorizontalComposer, vertical: false)
           }
-        }
-        HStack {
-          TextField("Message the assistant", text: $draft, axis: .vertical)
-            .lineLimit(1...3)
-            .foregroundStyle(Theme.primaryText)
-            .padding(.horizontal, 10)
-            .padding(.vertical, 8)
-            .background(Theme.surface, in: RoundedRectangle(cornerRadius: 10))
-            .overlay(
-              RoundedRectangle(cornerRadius: 10)
-                .strokeBorder(
-                  assistantFocused ? Theme.accent.opacity(0.6) : Theme.border,
-                  lineWidth: 1)
-            )
-            .focused($assistantFocused)
           if sending {
-            Button("Cancel", systemImage: "stop.circle.fill") { store.cancelAssistantRequest() }
-              .labelStyle(.iconOnly).font(.title2)
-              .tint(Theme.red)
-              .accessibilityLabel("Cancel assistant request")
-          } else {
-            Button("Send", systemImage: "arrow.up.circle.fill") { startSend() }
-              .labelStyle(.iconOnly).font(.title2)
-              .disabled(draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            HStack(spacing: 6) {
+              ProgressView().controlSize(.small)
+              Text(store.assistantStatus ?? AssistantClient.Progress.thinking.displayText)
+                .font(.caption)
+                .foregroundStyle(Theme.secondaryText)
+                .lineLimit(1)
+              if !compactHorizontalComposer {
+                Spacer()
+              }
+            }
+            .frame(maxWidth: compactHorizontalComposer ? 160 : nil, alignment: .leading)
+          }
+          HStack {
+            TextField("Message the assistant", text: $draft, axis: .vertical)
+              .lineLimit(compactHorizontalComposer ? 1...2 : 1...3)
+              .foregroundStyle(Theme.primaryText)
+              .padding(.horizontal, 10)
+              .padding(.vertical, 8)
+              .background(Theme.surface, in: RoundedRectangle(cornerRadius: 10))
+              .overlay(
+                RoundedRectangle(cornerRadius: 10)
+                  .strokeBorder(
+                    assistantFocused ? Theme.accent.opacity(0.6) : Theme.border,
+                    lineWidth: 1)
+              )
+              .focused($assistantFocused)
+            if sending {
+              Button("Cancel", systemImage: "stop.circle.fill") { store.cancelAssistantRequest() }
+                .labelStyle(.iconOnly).font(.title2)
+                .tint(Theme.red)
+                .accessibilityLabel("Cancel assistant request")
+            } else {
+              Button("Send", systemImage: "arrow.up.circle.fill") { startSend() }
+                .labelStyle(.iconOnly).font(.title2)
+                .disabled(draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }
           }
         }
       }
@@ -475,7 +503,9 @@ struct Workspace: View {
       .padding(.horizontal, 16)
       .frame(maxWidth: .infinity, minHeight: height, maxHeight: height, alignment: .leading)
       .background(Theme.surface)
-      .overlay(alignment: .bottom) { Divider().overlay(Theme.border) }
+      .overlay(alignment: .bottom) {
+        Rectangle().fill(Theme.border).frame(height: 1)
+      }
     }
     .buttonStyle(.plain)
     .accessibilityLabel("Switch to Document")
@@ -526,7 +556,9 @@ struct Workspace: View {
       .padding(.horizontal, 16)
       .frame(maxWidth: .infinity, minHeight: height, maxHeight: height, alignment: .leading)
       .background(Theme.surface)
-      .overlay(alignment: .top) { Divider().overlay(Theme.border) }
+      .overlay(alignment: .top) {
+        Rectangle().fill(Theme.border).frame(height: 1)
+      }
     }
     .buttonStyle(.plain)
     .accessibilityLabel("Switch to Assistant")
