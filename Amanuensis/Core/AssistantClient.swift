@@ -16,10 +16,31 @@ enum Provider: String, CaseIterable, Sendable {
     }
     return URL(string: base + "/chat/completions")!
   }
+
+  var modelsEndpoint: URL {
+    switch self {
+    case .openAI: return URL(string: "https://api.openai.com/v1/models")!
+    case .gemini: return URL(string: "https://generativelanguage.googleapis.com/v1beta/openai/models")!
+    case .openRouter: return URL(string: "https://openrouter.ai/api/v1/models")!
+    case .openCode: return URL(string: "https://opencode.ai/inference/v1/models")!
+    }
+  }
+
+  var requiresKeyForModelList: Bool {
+    switch self {
+    case .openAI, .gemini: return true
+    case .openRouter, .openCode: return false
+    }
+  }
 }
 
 struct AssistantClient: Sendable {
   typealias Transport = @Sendable (URLRequest) async throws -> (Data, URLResponse)
+
+  struct ModelInfo: Identifiable, Hashable, Sendable {
+    let id: String
+    let displayName: String?
+  }
 
   struct Failure: LocalizedError, Sendable {
     let message: String
@@ -402,19 +423,7 @@ struct AssistantClient: Sendable {
     }
     try Task.checkCancellation()
     guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
-      let status = (response as? HTTPURLResponse)?.statusCode ?? 0
-      let decodedError =
-        (try? JSONDecoder().decode(ErrorBody.self, from: data))?.message
-        ?? (try? JSONDecoder().decode([ErrorBody].self, from: data))?.first?.message
-      if let detail = decodedError,
-        !detail.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-      {
-        let trimmed = String(detail.trimmingCharacters(in: .whitespacesAndNewlines).prefix(240))
-        throw Failure(message: "\(provider.rawValue) returned HTTP \(status): \(trimmed)")
-      }
-      throw Failure(
-        message:
-          "\(provider.rawValue) returned HTTP \(status). Check the model, key, and account access.")
+      throw Self.httpFailure(provider: provider, response: response, data: data)
     }
 
     let decoded: Response
@@ -427,6 +436,240 @@ struct AssistantClient: Sendable {
       throw Failure(message: "The provider returned an empty response.")
     }
     return message
+  }
+
+  // MARK: - Model Discovery
+
+  private struct ModelsResponse: Decodable {
+    struct Entry: Decodable {
+      let id: String
+      let name: String?
+      let displayName: String?
+      let type: String?
+      let endpoints: [String]?
+      let capabilities: JSONValue?
+      let cost: JSONValue?
+      let supportedParameters: [String]?
+
+      enum CodingKeys: String, CodingKey {
+        case id
+        case name
+        case displayName = "display_name"
+        case type
+        case endpoints
+        case capabilities
+        case cost
+        case supportedParameters = "supported_parameters"
+      }
+    }
+
+    let data: [Entry]
+  }
+
+  private static let excludedModelTokens: Set<String> = [
+    "embed", "embedding", "embeddings",
+    "whisper", "tts", "transcribe", "realtime", "live", "audio", "speech",
+    "imagen", "veo", "sora", "image", "video",
+    "moderation", "aqa", "babbage", "davinci", "curie", "ada",
+    "decision",
+  ]
+
+  static func listModels(
+    for provider: Provider,
+    key: String,
+    transport: @escaping Transport = { try await URLSession.shared.data(for: $0) }
+  ) async throws -> [ModelInfo] {
+    let trimmedKey = key.trimmingCharacters(in: .whitespacesAndNewlines)
+    if provider.requiresKeyForModelList && trimmedKey.isEmpty {
+      throw Failure(
+        message: "Enter your \(provider.rawValue) API key first to load available models.")
+    }
+
+    var request = URLRequest(url: provider.modelsEndpoint)
+    request.httpMethod = "GET"
+    request.timeoutInterval = 20
+    if !trimmedKey.isEmpty {
+      request.setValue("Bearer " + trimmedKey, forHTTPHeaderField: "Authorization")
+    }
+
+    let data: Data
+    let response: URLResponse
+    do {
+      (data, response) = try await transport(request)
+    } catch let error as URLError where error.code == .cancelled {
+      throw CancellationError()
+    }
+    try Task.checkCancellation()
+
+    guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
+      throw httpFailure(provider: provider, response: response, data: data)
+    }
+
+    let decoded: ModelsResponse
+    do {
+      decoded = try JSONDecoder().decode(ModelsResponse.self, from: data)
+    } catch {
+      throw Failure(message: "Could not read the model list from \(provider.rawValue).")
+    }
+
+    var seen: Set<String> = []
+    var models: [ModelInfo] = []
+    models.reserveCapacity(decoded.data.count)
+
+    for entry in decoded.data {
+      var id = entry.id.trimmingCharacters(in: .whitespacesAndNewlines)
+      if provider == .gemini, id.hasPrefix("models/") {
+        id = String(id.dropFirst("models/".count))
+      }
+      guard !id.isEmpty, !seen.contains(id) else { continue }
+      guard isCandidateChatModel(id: id, entry: entry, provider: provider) else {
+        continue
+      }
+      seen.insert(id)
+      let rawName = (entry.displayName ?? entry.name)?
+        .trimmingCharacters(in: .whitespacesAndNewlines)
+      let displayName = (rawName?.isEmpty == false && rawName != id) ? rawName : nil
+      models.append(ModelInfo(id: id, displayName: displayName))
+    }
+
+    models.sort {
+      $0.id.localizedStandardCompare($1.id) == .orderedAscending
+    }
+    return models
+  }
+
+  private static func isCandidateChatModel(
+    id: String,
+    entry: ModelsResponse.Entry,
+    provider: Provider
+  ) -> Bool {
+    if let supportedParameters = entry.supportedParameters,
+      !supportedParameters.contains("tools")
+    {
+      return false
+    }
+
+    if let endpoints = entry.endpoints,
+      !endpoints.contains(where: { endpoint in
+        let normalized = endpoint.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return normalized == "/api/v1/chat/completions" || normalized == "/v1/chat/completions"
+      })
+    {
+      return false
+    }
+
+    if let type = entry.type?.trimmingCharacters(in: .whitespacesAndNewlines),
+      !type.isEmpty,
+      type.lowercased() != "chat"
+    {
+      return false
+    }
+
+    if let capabilities = entry.capabilities, !capabilitiesSupportTools(capabilities) {
+      return false
+    }
+
+    if provider == .openCode {
+      // OpenCode translates Chat Completions across paid text models, while free-tier
+      // models return HTTP 403 when accessed from external applications.
+      guard let type = entry.type?.trimmingCharacters(in: .whitespacesAndNewlines),
+        type.lowercased() == "chat",
+        let capabilities = entry.capabilities,
+        capabilitiesSupportTools(capabilities),
+        let cost = entry.cost,
+        hasPaidTextCost(cost)
+      else {
+        return false
+      }
+    }
+
+    let lowered = id.lowercased()
+    if lowered.contains("dall-e")
+      || lowered.contains("nano-banana")
+      || lowered.contains("gpt-3.5-turbo-instruct")
+    {
+      return false
+    }
+    let tokens = lowered.split { ch in
+      ch == "-" || ch == "_" || ch == "/" || ch == "." || ch == ":"
+    }
+    for token in tokens {
+      if excludedModelTokens.contains(String(token)) {
+        return false
+      }
+    }
+    return true
+  }
+
+  private static func hasPaidTextCost(_ value: JSONValue) -> Bool {
+    guard case .object(let costDict) = value else {
+      return false
+    }
+    let textDict: [String: JSONValue]
+    if case .object(let nested) = costDict["text"] {
+      textDict = nested
+    } else {
+      textDict = costDict
+    }
+    let inputPrice = numericPrice(textDict["input"]) ?? 0
+    let outputPrice = numericPrice(textDict["output"]) ?? 0
+    return inputPrice > 0 || outputPrice > 0
+  }
+
+  private static func numericPrice(_ value: JSONValue?) -> Double? {
+    guard let value else { return nil }
+    switch value {
+    case .int(let n):
+      return Double(n)
+    case .double(let d):
+      return d
+    case .string(let s):
+      return Double(s.trimmingCharacters(in: .whitespacesAndNewlines))
+    case .object(let dict):
+      return numericPrice(dict["price"])
+    default:
+      return nil
+    }
+  }
+
+  private static func capabilitiesSupportTools(_ value: JSONValue) -> Bool {
+    guard case .object(let dict) = value, let tools = dict["tools"] else {
+      return false
+    }
+    switch tools {
+    case .bool(let supported):
+      return supported
+    case .object(let toolDict):
+      if case .bool(let supported) = toolDict["supported"] {
+        return supported
+      }
+      if case .bool(let enabled) = toolDict["enabled"] {
+        return enabled
+      }
+      return false
+    default:
+      return false
+    }
+  }
+
+  private static func httpFailure(
+    provider: Provider,
+    response: URLResponse,
+    data: Data
+  ) -> Failure {
+    let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+    let decodedError =
+      (try? JSONDecoder().decode(ErrorBody.self, from: data))?.message
+      ?? (try? JSONDecoder().decode([ErrorBody].self, from: data))?.first?.message
+    if let detail = decodedError,
+      !detail.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    {
+      let trimmed = String(detail.trimmingCharacters(in: .whitespacesAndNewlines).prefix(240))
+      return Failure(message: "\(provider.rawValue) returned HTTP \(status): \(trimmed)")
+    }
+    return Failure(
+      message:
+        "\(provider.rawValue) returned HTTP \(status). Check the model, key, and account access.")
   }
 
   private static func toolProgressDetail(name: String, argumentsJSON: String) -> String? {

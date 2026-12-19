@@ -1354,4 +1354,183 @@ struct AgentToolsTests {
       #expect(await openAIServer.requests == 1)
     }
   }
+
+  @Test func testListModelsFiltersNormalizesAndHandlesAuthAcrossProviders() async throws {
+    // Gemini: requires key, strips "models/" prefix if present, filters non-chat modalities,
+    // deduplicates, and sorts naturally.
+    let geminiPayload = """
+      {
+        "data": [
+          {"id": "models/gemini-4-neon", "display_name": "Gemini 4 Neon"},
+          {"id": "gemini-4-neon"},
+          {"id": "gemini-4-hydrogen"},
+          {"id": "gemini-helium"},
+          {"id": "gemini-embedding-001"},
+          {"id": "imagen-3.0-generate-002"},
+          {"id": "veo-2.0-generate-001"},
+          {"id": "gemini-4-live"},
+          {"id": "nano-banana-pro"},
+          {"id": "gemini-decision-2"},
+          {"id": "aqa"}
+        ]
+      }
+      """
+    let geminiModels = try await AssistantClient.listModels(
+      for: .gemini,
+      key: "AIza-test",
+      transport: { req in
+        #expect(
+          req.url?.absoluteString
+            == "https://generativelanguage.googleapis.com/v1beta/openai/models")
+        #expect(req.httpMethod == "GET")
+        #expect(req.value(forHTTPHeaderField: "Authorization") == "Bearer AIza-test")
+        let http = HTTPURLResponse(
+          url: req.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+        return (Data(geminiPayload.utf8), http)
+      })
+    #expect(geminiModels.map(\.id) == ["gemini-4-hydrogen", "gemini-4-neon", "gemini-helium"])
+    #expect(geminiModels.first(where: { $0.id == "gemini-4-neon" })?.displayName == "Gemini 4 Neon")
+
+    // OpenRouter: uses supported_parameters and endpoints to keep interactive tool-capable chat
+    // models (including legitimate *-instruct models and excluding batch-only models), works without key.
+    let openRouterPayload = """
+      {
+        "data": [
+          {
+            "id": "anthropic/claude-sonnet-4.5",
+            "name": "Claude Sonnet 4.5",
+            "supported_parameters": ["tools", "tool_choice", "temperature"],
+            "endpoints": ["/api/v1/chat/completions", "/api/v1/messages"]
+          },
+          {
+            "id": "meta-llama/llama-3.3-70b-instruct",
+            "name": "Llama 3.3 70B Instruct",
+            "supported_parameters": ["tools", "tool_choice"],
+            "endpoints": ["/api/v1/chat/completions"]
+          },
+          {
+            "id": "openai/gpt-6.3-astra:batch",
+            "name": "GPT 6.3 Batch",
+            "supported_parameters": ["tools", "tool_choice"],
+            "endpoints": ["/api/v1/batches"]
+          },
+          {
+            "id": "some/no-tools-model",
+            "name": "No Tools",
+            "supported_parameters": ["temperature"],
+            "endpoints": ["/api/v1/chat/completions"]
+          },
+          {
+            "id": "openai/whisper-1",
+            "supported_parameters": ["tools"],
+            "endpoints": ["/api/v1/chat/completions"]
+          }
+        ]
+      }
+      """
+    let openRouterModels = try await AssistantClient.listModels(
+      for: .openRouter,
+      key: "",
+      transport: { req in
+        #expect(req.url?.absoluteString == "https://openrouter.ai/api/v1/models")
+        #expect(req.value(forHTTPHeaderField: "Authorization") == nil)
+        let http = HTTPURLResponse(
+          url: req.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+        return (Data(openRouterPayload.utf8), http)
+      })
+    #expect(
+      openRouterModels.map(\.id) == [
+        "anthropic/claude-sonnet-4.5", "meta-llama/llama-3.3-70b-instruct",
+      ])
+    #expect(openRouterModels[0].displayName == "Claude Sonnet 4.5")
+
+    // OpenCode: keeps paid type=chat tool-capable models across protocols (protocol translation),
+    // while excluding free-tier ($0) models, non-chat types, and models without tool support.
+    let openCodePayload = """
+      {
+        "data": [
+          {
+            "id": "kimi-k2.5",
+            "type": "chat",
+            "api": {"chat-completions": {"base_url": "https://opencode.ai/inference/openai/v1"}},
+            "capabilities": {"tools": {"supported": true}},
+            "cost": {"text": {"input": {"price": 2}, "output": {"price": 10}}}
+          },
+          {
+            "id": "claude-sonnet-5-5",
+            "type": "chat",
+            "api": {"messages": {"base_url": "https://opencode.ai/inference/anthropic/v1"}},
+            "capabilities": {"tools": {"supported": true}},
+            "cost": {"text": {"input": {"price": 2}, "output": {"price": 10}}}
+          },
+          {
+            "id": "gpt-6.2-sol",
+            "type": "chat",
+            "api": {"responses": {"base_url": "https://opencode.ai/inference/openai/v1"}},
+            "capabilities": {"tools": {"supported": true}},
+            "cost": {"text": {"input": {"price": 2}, "output": {"price": 10}}}
+          },
+          {
+            "id": "big-pickle",
+            "type": "chat",
+            "api": {"chat-completions": {"base_url": "https://opencode.ai/inference/openai/v1"}},
+            "capabilities": {"tools": {"supported": true}},
+            "cost": {"text": {"input": {"price": 0}, "output": {"price": 0}}}
+          },
+          {
+            "id": "chat-without-tools",
+            "type": "chat",
+            "capabilities": {"tools": {"supported": false}},
+            "cost": {"text": {"input": {"price": 1}, "output": {"price": 5}}}
+          },
+          {
+            "id": "some-embed-model",
+            "type": "embedding",
+            "capabilities": {"tools": {"supported": false}},
+            "cost": {"text": {"input": {"price": 0.1}, "output": {"price": 0}}}
+          }
+        ]
+      }
+      """
+    let openCodeModels = try await AssistantClient.listModels(
+      for: .openCode,
+      key: "",
+      transport: { req in
+        #expect(req.url?.absoluteString == "https://opencode.ai/inference/v1/models")
+        let http = HTTPURLResponse(
+          url: req.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+        return (Data(openCodePayload.utf8), http)
+      })
+    #expect(openCodeModels.map(\.id) == ["claude-sonnet-5-5", "gpt-6.2-sol", "kimi-k2.5"])
+
+    // OpenAI excludes legacy gpt-3.5-turbo-instruct while keeping chat models.
+    let openAIModels = try await AssistantClient.listModels(
+      for: .openAI,
+      key: "sk-test",
+      transport: { req in
+        #expect(req.url?.absoluteString == "https://api.openai.com/v1/models")
+        let http = HTTPURLResponse(
+          url: req.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+        return (
+          Data(
+            "{\"data\":[{\"id\":\"gpt-4o\"},{\"id\":\"gpt-3.5-turbo-instruct\"},{\"id\":\"text-embedding-3-large\"}]}"
+              .utf8), http
+        )
+      })
+    #expect(openAIModels.map(\.id) == ["gpt-4o"])
+
+    // OpenAI / Gemini reject missing key before making a network request.
+    do {
+      _ = try await AssistantClient.listModels(
+        for: .openAI,
+        key: "   ",
+        transport: { _ in
+          Issue.record("Should not send request without API key")
+          throw URLError(.cancelled)
+        })
+      Issue.record("Expected missing key failure")
+    } catch let error as AssistantClient.Failure {
+      #expect(error.message.contains("API key"))
+    }
+  }
 }
