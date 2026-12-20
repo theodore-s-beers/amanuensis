@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 struct Workspace: View {
   @ObservedObject var store: EditorStore
@@ -147,51 +148,33 @@ struct Workspace: View {
           })
       }
       .background(Theme.background.ignoresSafeArea())
-      .navigationTitle(page == .split ? "Amanuensis" : page.rawValue)
       .navigationBarTitleDisplayMode(.inline)
       .solarizedNavigationBar()
       .toolbar {
-        ToolbarItemGroup(placement: .topBarLeading) {
-          Button("Undo", systemImage: "arrow.uturn.backward") {
-            editor.performUndo(in: store)
-          }.disabled(!store.canUndo)
-          Button("Redo", systemImage: "arrow.uturn.forward") {
-            editor.performRedo(in: store)
-          }.disabled(!store.canRedo)
-        }
-        ToolbarItemGroup(placement: .topBarTrailing) {
-          if editor.documentFocused || assistantFocused {
-            Button("Done") {
-              editor.documentFocused = false
-              assistantFocused = false
-            }
-            .fontWeight(.semibold)
-          }
-          Menu {
-            Picker("Workspace view", selection: Binding(get: { page }, set: show)) {
-              ForEach(Page.allCases, id: \.self) { Text($0.rawValue).tag($0) }
-            }
-            Divider()
-            Button("Revision history", systemImage: "clock") {
-              guard editor.commitCompositionIfNeeded() else { return }
-              history = true
-            }
-            Button("Assistant settings", systemImage: "key") { settings = true }
-            Divider()
-            if store.needsDataPurge {
-              Button("Finish purging deleted data", systemImage: "eraser") {
-                store.finishPendingPurge()
-              }
-              .disabled(sending)
-            }
-            Button("Clear conversation", systemImage: "eraser", role: .destructive) {
-              clearingConversation = true
-            }
-            .disabled(sending || store.book.messages.isEmpty)
-            Button("Delete document and history", role: .destructive) { deleting = true }
-              .disabled(sending)
+        ToolbarItem(placement: .topBarLeading) {
+          Button {
+            guard editor.commitCompositionIfNeeded() else { return }
+            settings = true
           } label: {
-            Image(systemName: "ellipsis.circle").accessibilityLabel("Document options")
+            Image(systemName: "gearshape")
+              .accessibilityLabel("Assistant settings")
+          }
+        }
+        ToolbarItem(placement: .topBarTrailing) {
+          copyDocumentButton
+        }
+        if #available(iOS 26.0, *) {
+          ToolbarSpacer(.fixed, placement: .topBarTrailing)
+        }
+        ToolbarItem(placement: .topBarTrailing) {
+          documentOptionsMenu
+        }
+        if editor.documentFocused || assistantFocused {
+          if #available(iOS 26.0, *) {
+            ToolbarSpacer(.fixed, placement: .topBarTrailing)
+          }
+          ToolbarItem(placement: .topBarTrailing) {
+            doneKeyboardButton
           }
         }
       }
@@ -247,6 +230,59 @@ struct Workspace: View {
 
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
   @Environment(\.verticalSizeClass) private var verticalSizeClass
+
+  private var copyDocumentButton: some View {
+    CopyDocumentToolbarButton(isEmpty: store.book.text.isEmpty && !editor.hasMarkedText) {
+      guard editor.commitCompositionIfNeeded() else { return false }
+      guard !store.book.text.isEmpty else { return false }
+      UIPasteboard.general.string = store.book.text
+      return true
+    }
+  }
+
+  private var documentOptionsMenu: some View {
+    Menu {
+      Picker("Workspace view", selection: Binding(get: { page }, set: show)) {
+        ForEach(Page.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+      }
+      Divider()
+      Button("Undo", systemImage: "arrow.uturn.backward") {
+        editor.performUndo(in: store)
+      }
+      .disabled(!store.canUndo)
+      Button("Redo", systemImage: "arrow.uturn.forward") {
+        editor.performRedo(in: store)
+      }
+      .disabled(!store.canRedo)
+      Button("Revision history", systemImage: "clock") {
+        guard editor.commitCompositionIfNeeded() else { return }
+        history = true
+      }
+      Divider()
+      if store.needsDataPurge {
+        Button("Finish purging deleted data", systemImage: "eraser") {
+          store.finishPendingPurge()
+        }
+        .disabled(sending)
+      }
+      Button("Clear conversation", systemImage: "eraser", role: .destructive) {
+        clearingConversation = true
+      }
+      .disabled(sending || store.book.messages.isEmpty)
+      Button("Delete document and history", role: .destructive) { deleting = true }
+        .disabled(sending)
+    } label: {
+      Image(systemName: "ellipsis.circle").accessibilityLabel("Document options")
+    }
+  }
+
+  private var doneKeyboardButton: some View {
+    Button("Done") {
+      editor.documentFocused = false
+      assistantFocused = false
+    }
+    .fontWeight(.semibold)
+  }
 
   private func show(_ next: Page) {
     if next == .document {
@@ -623,6 +659,42 @@ struct Workspace: View {
         draft = ""
       }
     } catch { store.error = error.localizedDescription }
+  }
+}
+
+// Standalone toolbar button so its brief checkmark state never re-renders `Workspace`.
+private struct CopyDocumentToolbarButton: View {
+  let isEmpty: Bool
+  let onCopy: () -> Bool
+
+  @State private var copied = false
+  @State private var resetTask: Task<Void, Never>?
+
+  var body: some View {
+    Button {
+      guard onCopy() else { return }
+      copied = true
+      resetTask?.cancel()
+      resetTask = Task { @MainActor in
+        try? await Task.sleep(for: .seconds(1.5))
+        guard !Task.isCancelled else { return }
+        copied = false
+      }
+    } label: {
+      Image(systemName: copied ? "checkmark" : "doc.on.doc")
+        .accessibilityLabel(copied ? "Copied document" : "Copy document")
+    }
+    .tint(copied ? Theme.green : Theme.accent)
+    .disabled(isEmpty)
+    .onChange(of: isEmpty) { _, empty in
+      if empty {
+        resetTask?.cancel()
+        copied = false
+      }
+    }
+    .onDisappear {
+      resetTask?.cancel()
+    }
   }
 }
 

@@ -96,6 +96,18 @@ final class EditorIntegrationTests: XCTestCase {
 
   func testCompositionCommitsOnceAndPreservesCaretAcrossFocusDismissal() {
     fixture.focusEditor()
+    XCTAssertFalse(fixture.controller.hasMarkedText)
+
+    // Initial IME composition into an empty document reports marked text while non-empty,
+    // and clears it if the composition is erased back to empty.
+    fixture.textView.setMarkedText("漢", selectedRange: NSRange(location: 1, length: 0))
+    fixture.settle()
+    XCTAssertTrue(fixture.controller.hasMarkedText)
+    fixture.textView.setMarkedText("", selectedRange: NSRange(location: 0, length: 0))
+    fixture.textView.unmarkText()
+    fixture.settle()
+    XCTAssertFalse(fixture.controller.hasMarkedText)
+
     fixture.commitText("hello ")
     fixture.placeCaret(at: 6)
     let revisionsBefore = fixture.store.book.revisions.count
@@ -106,6 +118,7 @@ final class EditorIntegrationTests: XCTestCase {
     fixture.textView.setMarkedText("ka", selectedRange: NSRange(location: 2, length: 0))
     fixture.textView.setMarkedText("漢", selectedRange: NSRange(location: 1, length: 0))
     fixture.settle()
+    XCTAssertTrue(fixture.controller.hasMarkedText)
     XCTAssertEqual(fixture.store.book.revisions.count, revisionsBefore)
     XCTAssertEqual(fixture.store.book.text, "hello ")
 
@@ -113,6 +126,7 @@ final class EditorIntegrationTests: XCTestCase {
     // must commit the composition exactly once and keep the caret after "漢" (offset 7, not 6).
     fixture.controller.documentFocused = false
     fixture.settle()
+    XCTAssertFalse(fixture.controller.hasMarkedText)
     XCTAssertEqual(fixture.store.book.revisions.count, revisionsBefore + 1)
     fixture.assertConsistent(text: "hello 漢", selection: NSRange(location: 7, length: 0))
 

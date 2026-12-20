@@ -13,6 +13,7 @@ final class DocumentEditorController: ObservableObject {
   @Published var pendingCursor: (token: UUID, range: NSRange)?
   @Published var appliedHighlight: AppliedHighlight?
   @Published var documentFocused = false
+  @Published var hasMarkedText = false
 
   fileprivate var commitAction: (() -> Bool)?
 
@@ -233,6 +234,7 @@ struct DocumentTextView: UIViewRepresentable {
       if textView.markedTextRange != nil {
         textView.unmarkText()
       }
+      coordinator.syncMarkedTextState(from: textView, async: true)
       textView.clearHighlights()
       let previousSelection = textView.selectedRange
       if textDiffers {
@@ -647,16 +649,36 @@ struct DocumentTextView: UIViewRepresentable {
       return true
     }
 
+    func syncMarkedTextState(from textView: UITextView, async: Bool = false) {
+      let active = textView.markedTextRange != nil && !(textView.text ?? "").isEmpty
+      guard parent.controller.hasMarkedText != active else { return }
+      if async {
+        let controller = parent.controller
+        DispatchQueue.main.async { [weak textView] in
+          let currentActive =
+            textView.map { $0.markedTextRange != nil && !($0.text ?? "").isEmpty } ?? false
+          if controller.hasMarkedText != currentActive {
+            controller.hasMarkedText = currentActive
+          }
+        }
+      } else {
+        parent.controller.hasMarkedText = active
+      }
+    }
+
     func textViewDidChange(_ textView: UITextView) {
       guard !isSyncingFromModel else { return }
       (textView as? AmanuensisTextView)?.clearHighlights()
+      syncMarkedTextState(from: textView)
       // Wait for IME or dictation composition to commit before recording a revision.
       guard textView.markedTextRange == nil else { return }
       flushCommittedText(from: textView)
     }
 
     func textViewDidChangeSelection(_ textView: UITextView) {
-      guard !isSyncingFromModel, textView.markedTextRange == nil else { return }
+      guard !isSyncingFromModel else { return }
+      syncMarkedTextState(from: textView)
+      guard textView.markedTextRange == nil else { return }
       let current = textView.text ?? ""
       guard
         current.utf8.count == lastCommittedText.utf8.count
@@ -690,13 +712,16 @@ struct DocumentTextView: UIViewRepresentable {
       if textView.markedTextRange != nil {
         lastFlushSucceeded = nil
         textView.unmarkText()
+        syncMarkedTextState(from: textView)
         // If unmarkText synchronously flushed via textViewDidChange and failed,
         // the buffer was already reverted to lastCommittedText; propagate that failure.
         if lastFlushSucceeded == false {
           return false
         }
       }
-      return flushCommittedText(from: textView)
+      let committed = flushCommittedText(from: textView)
+      syncMarkedTextState(from: textView)
+      return committed
     }
 
     func textViewDidEndEditing(_ textView: UITextView) {
