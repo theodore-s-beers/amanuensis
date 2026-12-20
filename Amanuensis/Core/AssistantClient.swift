@@ -36,6 +36,7 @@ enum Provider: String, CaseIterable, Sendable {
 
 struct AssistantClient: Sendable {
   typealias Transport = @Sendable (URLRequest) async throws -> (Data, URLResponse)
+  static let requestCanceledText = "Request canceled."
 
   struct ModelInfo: Identifiable, Hashable, Sendable {
     let id: String
@@ -371,9 +372,26 @@ struct AssistantClient: Sendable {
 
     var turns: [ChatMessage] = [ChatMessage(role: "system", content: instruction)]
 
-    // Drop leading assistant messages if the window sliced mid-exchange, and merge consecutive
-    // same-role messages so strict OpenAI-compatible providers receive alternating user/assistant turns.
-    let recent = book.messages.suffix(12).drop(while: { !$0.fromWriter })
+    // Filter out canceled exchanges and earlier unanswered writer messages (e.g. from an
+    // interrupted session or failed request) so stale instructions are never replayed or merged
+    // into a subsequent prompt. Then drop leading assistant messages if the window sliced
+    // mid-exchange and merge any consecutive assistant messages for strict providers.
+    var activeMessages: [Message] = []
+    for message in book.messages {
+      if !message.fromWriter, message.proposal == nil, message.text == Self.requestCanceledText {
+        while activeMessages.last?.fromWriter == true {
+          activeMessages.removeLast()
+        }
+        continue
+      }
+      if message.fromWriter {
+        while activeMessages.last?.fromWriter == true {
+          activeMessages.removeLast()
+        }
+      }
+      activeMessages.append(message)
+    }
+    let recent = activeMessages.suffix(12).drop(while: { !$0.fromWriter })
     for message in recent {
       let role = message.fromWriter ? "user" : "assistant"
       var content = message.text

@@ -1533,4 +1533,51 @@ struct AgentToolsTests {
       #expect(error.message.contains("API key"))
     }
   }
+
+  @Test func testAssistantClientOmitsCanceledExchangesFromNextRequest() async throws {
+    var book = Notebook()
+    try book.commit([.between("", "Some draft text.")], base: book.head, origin: .writer)
+    book.messages.append(Message(fromWriter: true, text: "Earlier question"))
+    book.messages.append(Message(fromWriter: false, text: "Earlier answer"))
+    book.messages.append(Message(fromWriter: true, text: "Rewrite the whole article"))
+    book.messages.append(Message(fromWriter: false, text: AssistantClient.requestCanceledText))
+    book.messages.append(Message(fromWriter: true, text: "Only check my spelling"))
+
+    final class RequestRecorder: @unchecked Sendable {
+      var bodyText = ""
+    }
+    let recorder = RequestRecorder()
+
+    let client = AssistantClient(
+      provider: .openAI,
+      model: "gpt-4o",
+      key: "sk-test",
+      transport: { request in
+        recorder.bodyText = String(decoding: request.httpBody ?? Data(), as: UTF8.self)
+        let http = HTTPURLResponse(
+          url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+        let payload = #"{"choices":[{"message":{"role":"assistant","content":"Spelling looks good."}}]}"#
+        return (Data(payload.utf8), http)
+      })
+
+    let reply = try await client.reply(in: book, selection: NSRange(location: 0, length: 0))
+    #expect(reply.text == "Spelling looks good.")
+    #expect(recorder.bodyText.contains("Earlier question"))
+    #expect(recorder.bodyText.contains("Earlier answer"))
+    #expect(recorder.bodyText.contains("Only check my spelling"))
+    #expect(!recorder.bodyText.contains("Rewrite the whole article"))
+    #expect(!recorder.bodyText.contains(AssistantClient.requestCanceledText))
+
+    // Even without an explicit cancellation message (e.g. interrupted session or failed write),
+    // an earlier unanswered writer prompt must not merge into the next prompt.
+    var interruptedBook = Notebook()
+    try interruptedBook.commit(
+      [.between("", "Some draft text.")], base: interruptedBook.head, origin: .writer)
+    interruptedBook.messages.append(Message(fromWriter: true, text: "Rewrite my whole article"))
+    interruptedBook.messages.append(Message(fromWriter: true, text: "Only spellcheck"))
+    recorder.bodyText = ""
+    _ = try await client.reply(in: interruptedBook, selection: NSRange(location: 0, length: 0))
+    #expect(recorder.bodyText.contains("Only spellcheck"))
+    #expect(!recorder.bodyText.contains("Rewrite my whole article"))
+  }
 }

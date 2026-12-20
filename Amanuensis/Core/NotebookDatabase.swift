@@ -14,13 +14,203 @@ enum StorageError: LocalizedError {
   }
 }
 
+struct DocumentSummary: Identifiable, Equatable, Sendable {
+  let id: UUID
+  let customTitle: String?
+  let autoTitle: String
+  let subtitlePreview: String
+  let isTextEmpty: Bool
+  let createdAt: Date
+  let updatedAt: Date
+  let deletedAt: Date?
+  let revisionCount: Int
+  let messageCount: Int
+
+  var displayTitle: String {
+    if let custom = Self.normalizedTitle(customTitle) {
+      return custom
+    }
+    return autoTitle
+  }
+
+  var isTrashed: Bool { deletedAt != nil }
+
+  var isPristineBlank: Bool {
+    Self.normalizedTitle(customTitle) == nil
+      && isTextEmpty
+      && revisionCount <= 1
+      && messageCount == 0
+  }
+
+  func daysUntilPermanentDeletion(
+    now: Date = Date(),
+    retentionDays: Int = NotebookDatabase.trashRetentionDays
+  ) -> Int? {
+    guard let deletedAt else { return nil }
+    let expiration = deletedAt.addingTimeInterval(TimeInterval(retentionDays) * 86_400)
+    let remaining = expiration.timeIntervalSince(now)
+    if remaining <= 0 { return 0 }
+    return max(1, Int(ceil(remaining / 86_400)))
+  }
+
+  static func normalizedTitle(_ raw: String?) -> String? {
+    guard let raw else { return nil }
+    let collapsed = collapsedWhitespace(raw)
+    return collapsed.isEmpty ? nil : collapsed
+  }
+
+  static func derivedTitle(from text: String, maxCharacters: Int = 80) -> String? {
+    var lineStart = text.startIndex
+    var index = text.startIndex
+    while index < text.endIndex {
+      if text[index].isNewline {
+        let cleaned = collapsedPrefix(text[lineStart..<index], maxCharacters: maxCharacters)
+        if !cleaned.isEmpty {
+          return cleaned
+        }
+        index = text.index(after: index)
+        lineStart = index
+      } else {
+        index = text.index(after: index)
+      }
+    }
+    if lineStart < text.endIndex {
+      let cleaned = collapsedPrefix(text[lineStart..<text.endIndex], maxCharacters: maxCharacters)
+      if !cleaned.isEmpty {
+        return cleaned
+      }
+    }
+    return nil
+  }
+
+  static func deriveTitleAndSubtitle(
+    from text: String,
+    hasCustomTitle: Bool,
+    maxTitleCharacters: Int = 80,
+    maxSubtitleCharacters: Int = 120
+  ) -> (autoTitle: String, subtitlePreview: String) {
+    var firstNonEmptyLine: String?
+    var subtitle = ""
+    var subtitleTruncated = false
+
+    func processLine(_ line: Substring) {
+      if firstNonEmptyLine == nil {
+        let titleCandidate = collapsedPrefix(line, maxCharacters: maxTitleCharacters)
+        guard !titleCandidate.isEmpty else { return }
+        firstNonEmptyLine = titleCandidate
+        if !hasCustomTitle { return }
+      }
+      guard !subtitleTruncated else { return }
+      let needsSpace = !subtitle.isEmpty
+      let spaceCount = needsSpace ? 1 : 0
+      let remaining = maxSubtitleCharacters - subtitle.count - spaceCount
+      if remaining <= 0 {
+        // Only truncate if this line actually has non-whitespace content.
+        if line.contains(where: { !$0.isWhitespace && !$0.isNewline }) {
+          if subtitle.count >= maxSubtitleCharacters {
+            subtitle = String(subtitle.prefix(maxSubtitleCharacters - 1))
+          }
+          subtitle.append("…")
+          subtitleTruncated = true
+        }
+        return
+      }
+      let (fragment, wasTruncated) = collapsedSegment(line, maxCharacters: remaining)
+      guard !fragment.isEmpty else { return }
+      if wasTruncated {
+        if needsSpace && remaining > 1 {
+          subtitle.append(" ")
+          subtitle.append(contentsOf: fragment.prefix(remaining - 1))
+        } else if !needsSpace {
+          subtitle.append(contentsOf: fragment.prefix(max(0, remaining - 1)))
+        }
+        subtitle.append("…")
+        subtitleTruncated = true
+      } else {
+        if needsSpace { subtitle.append(" ") }
+        subtitle.append(fragment)
+      }
+    }
+
+    var lineStart = text.startIndex
+    var index = text.startIndex
+    while index < text.endIndex {
+      if text[index].isNewline {
+        processLine(text[lineStart..<index])
+        if firstNonEmptyLine != nil && subtitleTruncated { break }
+        index = text.index(after: index)
+        lineStart = index
+      } else {
+        index = text.index(after: index)
+      }
+    }
+    if !(firstNonEmptyLine != nil && subtitleTruncated), lineStart < text.endIndex {
+      processLine(text[lineStart..<text.endIndex])
+    }
+
+    return (firstNonEmptyLine ?? "Untitled", subtitle)
+  }
+
+  private static func collapsedPrefix(_ text: Substring, maxCharacters: Int) -> String {
+    let (segment, truncated) = collapsedSegment(text, maxCharacters: maxCharacters)
+    guard truncated else { return segment }
+    return String(segment.prefix(max(0, maxCharacters - 1))) + "…"
+  }
+
+  private static func collapsedSegment(
+    _ text: Substring,
+    maxCharacters: Int
+  ) -> (text: String, truncated: Bool) {
+    var result = ""
+    result.reserveCapacity(min(maxCharacters, 128))
+    var count = 0
+    var sawSpace = false
+    for ch in text {
+      if ch.isWhitespace || ch.isNewline {
+        if count > 0 { sawSpace = true }
+      } else {
+        if sawSpace {
+          if count >= maxCharacters { return (result, true) }
+          result.append(" ")
+          count += 1
+          sawSpace = false
+        }
+        if count >= maxCharacters { return (result, true) }
+        result.append(ch)
+        count += 1
+      }
+    }
+    return (result, false)
+  }
+
+  private static func collapsedWhitespace(_ text: String) -> String {
+    var result = ""
+    result.reserveCapacity(min(text.count, 128))
+    var sawSpace = false
+    for ch in text {
+      if ch.isWhitespace || ch.isNewline {
+        if !result.isEmpty { sawSpace = true }
+      } else {
+        if sawSpace {
+          result.append(" ")
+          sawSpace = false
+        }
+        result.append(ch)
+      }
+    }
+    return result
+  }
+}
+
 final class NotebookDatabase {
-  private static let schemaVersion: Int32 = 2
+  private static let schemaVersion: Int32 = 3
+  static let trashRetentionDays = 30
 
   let url: URL
   private let legacyJSONURL: URL?
   private let db: OpaquePointer
   private(set) var needsPurge = false
+  private(set) var activeDocumentID: UUID?
 
   init(url: URL, legacyJSONURL: URL? = nil, busyTimeoutMs: Int32 = 5000) throws {
     self.url = url
@@ -47,7 +237,10 @@ final class NotebookDatabase {
   }
 
   static func open(
-    url: URL, migratingLegacyJSON legacyURL: URL? = nil, busyTimeoutMs: Int32 = 5000
+    url: URL,
+    migratingLegacyJSON legacyURL: URL? = nil,
+    busyTimeoutMs: Int32 = 5000,
+    now: Date = Date()
   ) throws -> (NotebookDatabase, Notebook) {
     let database = try NotebookDatabase(
       url: url, legacyJSONURL: legacyURL, busyTimeoutMs: busyTimeoutMs)
@@ -63,12 +256,13 @@ final class NotebookDatabase {
       let validated = try Notebook(
         revisions: decoded.revisions, head: decoded.head,
         text: decoded.text, messages: decoded.messages)
-      try database.replace(with: validated)
+      try database.replace(with: validated, now: now)
       try? database.removeFileIfPresent(at: legacyURL)
       return (database, validated)
     }
 
-    let book = try database.load()
+    let book = try database.load(now: now)
+    _ = try? database.purgeExpiredTrash(now: now)
     if hasLegacy, let legacyURL {
       try? database.removeFileIfPresent(at: legacyURL)
     }
@@ -78,33 +272,69 @@ final class NotebookDatabase {
     return (database, book)
   }
 
-  func load() throws -> Notebook {
-    let state: (head: UUID, text: String, needsPurge: Bool)? = try querySingle(
-      "SELECT head_id, text, needs_purge FROM notebook_state WHERE id = 1;"
-    ) { stmt in
-      let headString = try columnText(stmt, 0)
-      guard let head = UUID(uuidString: headString) else { throw NotebookError.invalidHistory }
-      let text = try columnText(stmt, 1)
-      let needsPurgeValue = sqlite3_column_int64(stmt, 2)
-      guard needsPurgeValue == 0 || needsPurgeValue == 1 else {
-        throw NotebookError.invalidHistory
-      }
-      return (head, text, needsPurgeValue == 1)
-    }
+  // MARK: - Loading & Document Library Queries
 
-    guard let state else {
-      guard try isUninitialized() else { throw NotebookError.invalidHistory }
-      let fresh = Notebook()
-      try transaction {
-        try insertNotebookContents(fresh, needsPurge: false)
+  func load(now: Date = Date()) throws -> Notebook {
+    let appState = try readAppState()
+
+    if let appState {
+      needsPurge = appState.needsPurge
+      if let activeID = appState.activeDocumentID,
+        try isActiveDocument(activeID)
+      {
+        activeDocumentID = activeID
+        return try loadDocument(id: activeID)
       }
+    } else if try isUninitialized() {
+      let (docID, fresh) = try createDocument(title: nil, activate: true, now: now)
+      activeDocumentID = docID
       needsPurge = false
       return fresh
     }
 
+    // Active pointer is nil or points to a trashed document: open most recent active doc or create one.
+    if let fallbackID = try mostRecentActiveDocumentID() {
+      try setActiveDocumentID(fallbackID)
+      activeDocumentID = fallbackID
+      return try loadDocument(id: fallbackID)
+    }
+
+    // Only allow creating a fresh document if the existing database is otherwise valid.
+    if appState == nil {
+      throw NotebookError.invalidHistory
+    }
+    try verifyNoOrphanedRows()
+    let (docID, fresh) = try createDocument(title: nil, activate: true, now: now)
+    activeDocumentID = docID
+    return fresh
+  }
+
+  func loadDocument(id documentID: UUID) throws -> Notebook {
+    let docRow: (head: UUID, text: String)? = try querySingle(
+      "SELECT head_id, text FROM documents WHERE id = ?;",
+      bind: { stmt in
+        try bindText(stmt, 1, documentID.uuidString)
+      }
+    ) { stmt in
+      let headString = try columnText(stmt, 0)
+      guard let head = UUID(uuidString: headString) else { throw NotebookError.invalidHistory }
+      let text = try columnText(stmt, 1)
+      return (head, text)
+    }
+    guard let docRow else { throw NotebookError.invalidHistory }
+
     var editsByRevision: [UUID: [Edit]] = [:]
     try queryEach(
-      "SELECT revision_id, position, utf8_offset, removed, inserted FROM edits ORDER BY revision_id, position ASC;"
+      """
+      SELECT e.revision_id, e.position, e.utf8_offset, e.removed, e.inserted
+      FROM edits e
+      INNER JOIN revisions r ON r.id = e.revision_id
+      WHERE r.document_id = ?
+      ORDER BY e.revision_id, e.position ASC;
+      """,
+      bind: { stmt in
+        try bindText(stmt, 1, documentID.uuidString)
+      }
     ) { stmt in
       let revString = try columnText(stmt, 0)
       guard let revID = UUID(uuidString: revString) else { throw NotebookError.invalidHistory }
@@ -121,7 +351,15 @@ final class NotebookDatabase {
 
     var revisions: [Revision] = []
     try queryEach(
-      "SELECT id, parent_id, timestamp, origin, edit_count FROM revisions ORDER BY seq ASC;"
+      """
+      SELECT id, parent_id, timestamp, origin, edit_count
+      FROM revisions
+      WHERE document_id = ?
+      ORDER BY seq ASC;
+      """,
+      bind: { stmt in
+        try bindText(stmt, 1, documentID.uuidString)
+      }
     ) { stmt in
       let idString = try columnText(stmt, 0)
       guard let id = UUID(uuidString: idString) else { throw NotebookError.invalidHistory }
@@ -149,7 +387,16 @@ final class NotebookDatabase {
 
     var proposalEditsByMessage: [UUID: [Edit]] = [:]
     try queryEach(
-      "SELECT message_id, position, utf8_offset, removed, inserted FROM proposal_edits ORDER BY message_id, position ASC;"
+      """
+      SELECT pe.message_id, pe.position, pe.utf8_offset, pe.removed, pe.inserted
+      FROM proposal_edits pe
+      INNER JOIN messages m ON m.id = pe.message_id
+      WHERE m.document_id = ?
+      ORDER BY pe.message_id, pe.position ASC;
+      """,
+      bind: { stmt in
+        try bindText(stmt, 1, documentID.uuidString)
+      }
     ) { stmt in
       let msgString = try columnText(stmt, 0)
       guard let msgID = UUID(uuidString: msgString) else { throw NotebookError.invalidHistory }
@@ -169,8 +416,12 @@ final class NotebookDatabase {
       """
       SELECT id, from_writer, text, proposal_base_id, proposal_edit_count
       FROM messages
+      WHERE document_id = ?
       ORDER BY seq ASC;
-      """
+      """,
+      bind: { stmt in
+        try bindText(stmt, 1, documentID.uuidString)
+      }
     ) { stmt in
       let idString = try columnText(stmt, 0)
       guard let id = UUID(uuidString: idString) else { throw NotebookError.invalidHistory }
@@ -201,61 +452,369 @@ final class NotebookDatabase {
     }
     guard proposalEditsByMessage.isEmpty else { throw NotebookError.invalidHistory }
 
-    let book = try Notebook(
-      revisions: revisions, head: state.head, text: state.text, messages: messages)
-    needsPurge = state.needsPurge
-    return book
+    try verifyNoOrphanedRows()
+
+    return try Notebook(
+      revisions: revisions, head: docRow.head, text: docRow.text, messages: messages)
+  }
+
+  func listDocuments(trashed: Bool = false) throws -> [DocumentSummary] {
+    let filter = trashed ? "d.deleted_at IS NOT NULL" : "d.deleted_at IS NULL"
+    let order = trashed ? "d.deleted_at DESC, d.updated_at DESC" : "d.updated_at DESC, d.created_at DESC"
+    var results: [DocumentSummary] = []
+    try queryEach(
+      """
+      SELECT
+        d.id,
+        d.title,
+        d.text,
+        d.created_at,
+        d.updated_at,
+        d.deleted_at,
+        (SELECT COUNT(*) FROM revisions r WHERE r.document_id = d.id),
+        (SELECT COUNT(*) FROM messages m WHERE m.document_id = d.id)
+      FROM documents d
+      WHERE \(filter)
+      ORDER BY \(order);
+      """
+    ) { stmt in
+      results.append(try parseDocumentSummary(stmt))
+    }
+    return results
+  }
+
+  func documentSummary(for documentID: UUID) throws -> DocumentSummary {
+    let summary: DocumentSummary? = try querySingle(
+      """
+      SELECT
+        d.id,
+        d.title,
+        d.text,
+        d.created_at,
+        d.updated_at,
+        d.deleted_at,
+        (SELECT COUNT(*) FROM revisions r WHERE r.document_id = d.id),
+        (SELECT COUNT(*) FROM messages m WHERE m.document_id = d.id)
+      FROM documents d
+      WHERE d.id = ?;
+      """,
+      bind: { stmt in
+        try bindText(stmt, 1, documentID.uuidString)
+      }
+    ) { stmt in
+      try parseDocumentSummary(stmt)
+    }
+    guard let summary else { throw NotebookError.invalidHistory }
+    return summary
+  }
+
+  /// Unicode-aware search across titles and full document text for active (non-trashed) documents.
+  func searchActiveDocumentIDs(query: String) throws -> Set<UUID> {
+    let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty else { return [] }
+    var matches: Set<UUID> = []
+    try queryEach(
+      "SELECT id, title, text FROM documents WHERE deleted_at IS NULL;"
+    ) { stmt in
+      let idString = try columnText(stmt, 0)
+      guard let id = UUID(uuidString: idString) else { throw NotebookError.invalidHistory }
+      let title = columnOptionalText(stmt, 1)
+      let text = try columnText(stmt, 2)
+      let displayTitle =
+        DocumentSummary.normalizedTitle(title)
+        ?? DocumentSummary.derivedTitle(from: text)
+        ?? "Untitled"
+      if displayTitle.localizedCaseInsensitiveContains(trimmed)
+        || text.localizedCaseInsensitiveContains(trimmed)
+      {
+        matches.insert(id)
+      }
+    }
+    return matches
+  }
+
+  // MARK: - Multi-Document Lifecycle
+
+  @discardableResult
+  func createDocument(
+    title: String? = nil,
+    activate: Bool = true,
+    cancellationMessage: Message? = nil,
+    now: Date = Date()
+  ) throws -> (id: UUID, book: Notebook) {
+    let docID = UUID()
+    let fresh = Notebook()
+    let normalizedTitle = DocumentSummary.normalizedTitle(title)
+    try transaction {
+      if activate,
+        let cancellationMessage,
+        let previousID = try readAppState()?.activeDocumentID ?? activeDocumentID,
+        try isActiveDocument(previousID)
+      {
+        try insertMessage(cancellationMessage, documentID: previousID)
+      }
+      try insertDocument(
+        id: docID,
+        book: fresh,
+        title: normalizedTitle,
+        createdAt: now,
+        updatedAt: now,
+        deletedAt: nil)
+      if activate {
+        try upsertAppState(activeDocumentID: docID, needsPurge: needsPurge)
+      } else {
+        try ensureAppStateRowExists()
+      }
+    }
+    if activate {
+      activeDocumentID = docID
+    }
+    return (docID, fresh)
+  }
+
+  func openDocument(
+    _ documentID: UUID,
+    cancellationMessage: Message? = nil
+  ) throws -> Notebook {
+    var loaded: Notebook?
+    try transaction {
+      guard try isActiveDocument(documentID) else {
+        throw NotebookError.invalidHistory
+      }
+      let book = try loadDocument(id: documentID)
+      if let cancellationMessage,
+        let previousID = try readAppState()?.activeDocumentID ?? activeDocumentID,
+        previousID != documentID,
+        try isActiveDocument(previousID)
+      {
+        try insertMessage(cancellationMessage, documentID: previousID)
+      }
+      try upsertAppState(activeDocumentID: documentID, needsPurge: needsPurge)
+      loaded = book
+    }
+    activeDocumentID = documentID
+    return loaded!
+  }
+
+  func renameDocument(_ documentID: UUID, title: String?, now: Date = Date()) throws {
+    let normalized = DocumentSummary.normalizedTitle(title)
+    try transaction {
+      try withStatement(
+        "UPDATE documents SET title = ?, updated_at = ? WHERE id = ? AND deleted_at IS NULL;"
+      ) { stmt in
+        if let normalized {
+          try bindText(stmt, 1, normalized)
+        } else {
+          try bindNull(stmt, 1)
+        }
+        try bindDouble(stmt, 2, now.timeIntervalSinceReferenceDate)
+        try bindText(stmt, 3, documentID.uuidString)
+        try stepDone(stmt)
+      }
+      guard sqlite3_changes(db) == 1 else { throw NotebookError.invalidHistory }
+    }
+  }
+
+  /// Soft-deletes a document into Trash. If it was the active document, switches to the next most
+  /// recently updated active document (or creates a fresh blank document if none remain) and returns it.
+  @discardableResult
+  func trashDocument(
+    _ documentID: UUID,
+    cancellationMessage: Message? = nil,
+    now: Date = Date()
+  ) throws -> (activeID: UUID, activeBook: Notebook)? {
+    var nextActive: (UUID, Notebook)?
+
+    try transaction {
+      let currentActive = try readAppState()?.activeDocumentID ?? activeDocumentID
+      let wasActive = (documentID == currentActive)
+
+      try withStatement(
+        "UPDATE documents SET deleted_at = ? WHERE id = ? AND deleted_at IS NULL;"
+      ) { stmt in
+        try bindDouble(stmt, 1, now.timeIntervalSinceReferenceDate)
+        try bindText(stmt, 2, documentID.uuidString)
+        try stepDone(stmt)
+      }
+      guard sqlite3_changes(db) == 1 else { throw NotebookError.invalidHistory }
+
+      if wasActive {
+        if let cancellationMessage {
+          try insertMessage(cancellationMessage, documentID: documentID)
+        }
+        if let fallbackID = try mostRecentActiveDocumentID() {
+          try upsertAppState(activeDocumentID: fallbackID, needsPurge: needsPurge)
+          nextActive = (fallbackID, try loadDocument(id: fallbackID))
+        } else {
+          let freshID = UUID()
+          let freshBook = Notebook()
+          try insertDocument(
+            id: freshID,
+            book: freshBook,
+            title: nil,
+            createdAt: now,
+            updatedAt: now,
+            deletedAt: nil)
+          try upsertAppState(activeDocumentID: freshID, needsPurge: needsPurge)
+          nextActive = (freshID, freshBook)
+        }
+      }
+    }
+
+    if let nextActive {
+      activeDocumentID = nextActive.0
+    }
+    return nextActive
+  }
+
+  func restoreDocumentFromTrash(_ documentID: UUID, now: Date = Date()) throws {
+    try transaction {
+      try withStatement(
+        "UPDATE documents SET deleted_at = NULL, updated_at = ? WHERE id = ? AND deleted_at IS NOT NULL;"
+      ) { stmt in
+        try bindDouble(stmt, 1, now.timeIntervalSinceReferenceDate)
+        try bindText(stmt, 2, documentID.uuidString)
+        try stepDone(stmt)
+      }
+      guard sqlite3_changes(db) == 1 else { throw NotebookError.invalidHistory }
+    }
+  }
+
+  func permanentlyDeleteTrashedDocument(_ documentID: UUID) throws {
+    try transaction {
+      let isTrashed: Bool = try querySingle(
+        "SELECT 1 FROM documents WHERE id = ? AND deleted_at IS NOT NULL;",
+        bind: { stmt in try bindText(stmt, 1, documentID.uuidString) }
+      ) { _ in true } ?? false
+      guard isTrashed else { throw NotebookError.invalidHistory }
+      try deleteDocumentRows(id: documentID)
+      try setNeedsPurgeFlag(true)
+    }
+    needsPurge = true
+    try purgeDeletedData()
   }
 
   @discardableResult
-  func commit(_ edits: [Edit], base: UUID, origin: Origin, in book: inout Notebook) throws -> Bool {
+  func emptyTrash(documentIDs: [UUID]? = nil) throws -> Int {
+    var deletedCount = 0
+    try transaction {
+      let trashedIDs: [UUID]
+      if let documentIDs {
+        trashedIDs = try filterTrashedDocumentIDs(documentIDs)
+      } else {
+        trashedIDs = try queryTrashedDocumentIDs(olderThan: nil)
+      }
+      guard !trashedIDs.isEmpty else { return }
+      for id in trashedIDs {
+        try deleteDocumentRows(id: id)
+      }
+      try setNeedsPurgeFlag(true)
+      deletedCount = trashedIDs.count
+    }
+    guard deletedCount > 0 else { return 0 }
+    needsPurge = true
+    try purgeDeletedData()
+    return deletedCount
+  }
+
+  @discardableResult
+  func purgeExpiredTrash(
+    now: Date = Date(),
+    retentionDays: Int = NotebookDatabase.trashRetentionDays
+  ) throws -> Int {
+    let cutoff = now.addingTimeInterval(-TimeInterval(retentionDays) * 86_400)
+    var deletedCount = 0
+    try transaction {
+      let expiredIDs = try queryTrashedDocumentIDs(olderThan: cutoff)
+      guard !expiredIDs.isEmpty else { return }
+      for id in expiredIDs {
+        try deleteDocumentRows(id: id)
+      }
+      try setNeedsPurgeFlag(true)
+      deletedCount = expiredIDs.count
+    }
+    guard deletedCount > 0 else { return 0 }
+    needsPurge = true
+    try purgeDeletedData()
+    return deletedCount
+  }
+
+  // MARK: - Active Document Mutations
+
+  @discardableResult
+  func commit(
+    _ edits: [Edit],
+    base: UUID,
+    origin: Origin,
+    in book: inout Notebook,
+    now: Date = Date()
+  ) throws -> Bool {
+    let docID = try requireActiveDocumentID()
+    let expectedHead = book.head
     var next = book
     guard let revision = try next.commit(edits, base: base, origin: origin) else { return false }
     try transaction {
-      try insertRevision(revision)
-      try updateState(head: next.head, text: next.text)
+      try assertActiveDocumentHead(expectedHead, documentID: docID)
+      try insertRevision(revision, documentID: docID)
+      try updateDocumentState(documentID: docID, head: next.head, text: next.text, updatedAt: now)
     }
     book = next
     return true
   }
 
-  func checkout(_ id: UUID, in book: inout Notebook) throws {
+  func checkout(_ id: UUID, in book: inout Notebook, now: Date = Date()) throws {
+    let docID = try requireActiveDocumentID()
+    let expectedHead = book.head
     var next = book
     try next.checkout(id)
     try transaction {
-      try updateState(head: next.head, text: next.text)
+      try assertActiveDocumentHead(expectedHead, documentID: docID)
+      try updateDocumentState(documentID: docID, head: next.head, text: next.text, updatedAt: now)
     }
     book = next
   }
 
   @discardableResult
-  func restore(_ id: UUID, in book: inout Notebook) throws -> Bool {
+  func restore(_ id: UUID, in book: inout Notebook, now: Date = Date()) throws -> Bool {
+    let docID = try requireActiveDocumentID()
+    let expectedHead = book.head
     var next = book
     guard let revision = try next.restore(id) else { return false }
     try transaction {
-      try insertRevision(revision)
-      try updateState(head: next.head, text: next.text)
+      try assertActiveDocumentHead(expectedHead, documentID: docID)
+      try insertRevision(revision, documentID: docID)
+      try updateDocumentState(documentID: docID, head: next.head, text: next.text, updatedAt: now)
     }
     book = next
     return true
   }
 
-  func appendMessage(_ message: Message, in book: inout Notebook) throws {
+  func appendMessage(_ message: Message, in book: inout Notebook, now: Date = Date()) throws {
+    let docID = try requireActiveDocumentID()
+    let expectedHead = book.head
     var next = book
     next.messages.append(message)
     try transaction {
-      try insertMessage(message)
+      try assertActiveDocumentHead(expectedHead, documentID: docID)
+      try insertMessage(message, documentID: docID)
+      try touchDocument(documentID: docID, updatedAt: now)
     }
     book = next
   }
 
-  func clearMessages(in book: inout Notebook) throws {
+  func clearMessages(in book: inout Notebook, now: Date = Date()) throws {
+    let docID = try requireActiveDocumentID()
+    let expectedHead = book.head
     var next = book
     next.messages.removeAll()
     try transaction {
-      try execute("DELETE FROM proposal_edits;")
-      try execute("DELETE FROM messages;")
-      try execute("UPDATE notebook_state SET needs_purge = 1 WHERE id = 1;")
+      try assertActiveDocumentHead(expectedHead, documentID: docID)
+      try withStatement("DELETE FROM messages WHERE document_id = ?;") { stmt in
+        try bindText(stmt, 1, docID.uuidString)
+        try stepDone(stmt)
+      }
+      try touchDocument(documentID: docID, updatedAt: now)
+      try setNeedsPurgeFlag(true)
     }
     needsPurge = true
     book = next
@@ -267,22 +826,42 @@ final class NotebookDatabase {
     try purgeDeletedData()
   }
 
-  func replace(with book: Notebook) throws {
+  func replace(with book: Notebook, now: Date = Date()) throws {
     _ = try Notebook(
       revisions: book.revisions, head: book.head, text: book.text, messages: book.messages)
+    let docID = UUID()
+    let createdAt = book.revisions.map(\.date).min() ?? now
+    let updatedAt = book.revisions.map(\.date).max() ?? now
     try transaction {
       try clearAllTables()
-      try insertNotebookContents(book, needsPurge: false)
+      try insertDocument(
+        id: docID,
+        book: book,
+        title: nil,
+        createdAt: createdAt,
+        updatedAt: updatedAt,
+        deletedAt: nil)
+      try upsertAppState(activeDocumentID: docID, needsPurge: false)
     }
+    activeDocumentID = docID
     needsPurge = false
   }
 
-  func reset(in book: inout Notebook) throws {
+  func reset(in book: inout Notebook, now: Date = Date()) throws {
+    let freshID = UUID()
     let fresh = Notebook()
     try transaction {
       try clearAllTables()
-      try insertNotebookContents(fresh, needsPurge: true)
+      try insertDocument(
+        id: freshID,
+        book: fresh,
+        title: nil,
+        createdAt: now,
+        updatedAt: now,
+        deletedAt: nil)
+      try upsertAppState(activeDocumentID: freshID, needsPurge: true)
     }
+    activeDocumentID = freshID
     needsPurge = true
     book = fresh
     try purgeDeletedData()
@@ -299,7 +878,7 @@ final class NotebookDatabase {
   }
 
   private func isUninitialized() throws -> Bool {
-    if try tableRowCount("notebook_state") > 0 { return false }
+    if try tableRowCount("documents") > 0 || tableRowCount("app_state") > 0 { return false }
     let leftover =
       try tableRowCount("revisions")
       + tableRowCount("edits")
@@ -309,6 +888,21 @@ final class NotebookDatabase {
     return true
   }
 
+  private func verifyNoOrphanedRows() throws {
+    let orphanCount = try querySingle(
+      """
+      SELECT
+        (SELECT COUNT(*) FROM revisions WHERE document_id NOT IN (SELECT id FROM documents))
+        + (SELECT COUNT(*) FROM messages WHERE document_id NOT IN (SELECT id FROM documents))
+        + (SELECT COUNT(*) FROM edits WHERE revision_id NOT IN (SELECT id FROM revisions))
+        + (SELECT COUNT(*) FROM proposal_edits WHERE message_id NOT IN (SELECT id FROM messages));
+      """
+    ) { stmt in
+      sqlite3_column_int64(stmt, 0)
+    } ?? 0
+    guard orphanCount == 0 else { throw NotebookError.invalidHistory }
+  }
+
   private func tableRowCount(_ table: String) throws -> Int64 {
     try querySingle("SELECT COUNT(*) FROM \(table);") { stmt in
       sqlite3_column_int64(stmt, 0)
@@ -316,118 +910,457 @@ final class NotebookDatabase {
   }
 
   private func migrateSchema() throws {
-    let version = try querySingle("PRAGMA user_version;") { stmt in
+    var version = try querySingle("PRAGMA user_version;") { stmt in
       sqlite3_column_int(stmt, 0)
     } ?? 0
 
-    switch version {
-    case 0:
+    if version == 0 {
       try transaction {
-        try execute(
-          """
-          CREATE TABLE IF NOT EXISTS revisions (
-            seq INTEGER PRIMARY KEY AUTOINCREMENT,
-            id TEXT NOT NULL UNIQUE,
-            parent_id TEXT REFERENCES revisions(id),
-            timestamp REAL NOT NULL,
-            origin TEXT NOT NULL CHECK (origin IN ('writer', 'assistant', 'restoration')),
-            edit_count INTEGER NOT NULL CHECK (edit_count >= 0)
-          );
-
-          CREATE INDEX IF NOT EXISTS idx_revisions_parent ON revisions(parent_id);
-
-          CREATE TABLE IF NOT EXISTS edits (
-            revision_id TEXT NOT NULL REFERENCES revisions(id) ON DELETE CASCADE,
-            position INTEGER NOT NULL,
-            utf8_offset INTEGER NOT NULL CHECK (utf8_offset >= 0),
-            removed TEXT NOT NULL,
-            inserted TEXT NOT NULL,
-            PRIMARY KEY (revision_id, position)
-          );
-
-          CREATE TABLE IF NOT EXISTS notebook_state (
-            id INTEGER PRIMARY KEY CHECK (id = 1),
-            head_id TEXT NOT NULL REFERENCES revisions(id),
-            text TEXT NOT NULL,
-            needs_purge INTEGER NOT NULL DEFAULT 0 CHECK (needs_purge IN (0, 1))
-          );
-
-          CREATE TABLE IF NOT EXISTS messages (
-            seq INTEGER PRIMARY KEY AUTOINCREMENT,
-            id TEXT NOT NULL UNIQUE,
-            from_writer INTEGER NOT NULL CHECK (from_writer IN (0, 1)),
-            text TEXT NOT NULL,
-            proposal_base_id TEXT REFERENCES revisions(id),
-            proposal_edit_count INTEGER,
-            CHECK (
-              (proposal_base_id IS NULL AND proposal_edit_count IS NULL)
-              OR
-              (proposal_base_id IS NOT NULL AND proposal_edit_count > 0)
-            )
-          );
-
-          CREATE TABLE IF NOT EXISTS proposal_edits (
-            message_id TEXT NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
-            position INTEGER NOT NULL,
-            utf8_offset INTEGER NOT NULL CHECK (utf8_offset >= 0),
-            removed TEXT NOT NULL,
-            inserted TEXT NOT NULL,
-            PRIMARY KEY (message_id, position)
-          );
-
-          PRAGMA user_version = \(Self.schemaVersion);
-          """)
+        try createV3Schema()
+        try execute("PRAGMA user_version = \(Self.schemaVersion);")
       }
-    case 1:
+      return
+    }
+
+    if version == 1 {
       try transaction {
         try execute(
           """
           ALTER TABLE notebook_state
             ADD COLUMN needs_purge INTEGER NOT NULL DEFAULT 0 CHECK (needs_purge IN (0, 1));
-          PRAGMA user_version = \(Self.schemaVersion);
+          PRAGMA user_version = 2;
           """)
       }
-    case Self.schemaVersion:
-      break
-    default:
+      version = 2
+    }
+
+    if version == 2 {
+      try migrateV2ToV3()
+      version = Self.schemaVersion
+    }
+
+    guard version == Self.schemaVersion else {
       throw NotebookError.invalidHistory
+    }
+  }
+
+  private func createV3Schema() throws {
+    try execute(
+      """
+      CREATE TABLE IF NOT EXISTS documents (
+        id TEXT PRIMARY KEY,
+        title TEXT,
+        head_id TEXT,
+        text TEXT NOT NULL,
+        created_at REAL NOT NULL,
+        updated_at REAL NOT NULL,
+        deleted_at REAL,
+        FOREIGN KEY (id, head_id) REFERENCES revisions(document_id, id)
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_documents_active_updated
+        ON documents(deleted_at, updated_at DESC);
+
+      CREATE TABLE IF NOT EXISTS revisions (
+        seq INTEGER PRIMARY KEY AUTOINCREMENT,
+        id TEXT NOT NULL UNIQUE,
+        document_id TEXT NOT NULL REFERENCES documents(id) ON DELETE CASCADE,
+        parent_id TEXT,
+        timestamp REAL NOT NULL,
+        origin TEXT NOT NULL CHECK (origin IN ('writer', 'assistant', 'restoration')),
+        edit_count INTEGER NOT NULL CHECK (edit_count >= 0),
+        UNIQUE (document_id, id),
+        FOREIGN KEY (document_id, parent_id) REFERENCES revisions(document_id, id)
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_revisions_doc_seq ON revisions(document_id, seq);
+      CREATE INDEX IF NOT EXISTS idx_revisions_doc_parent ON revisions(document_id, parent_id);
+
+      CREATE TABLE IF NOT EXISTS edits (
+        revision_id TEXT NOT NULL REFERENCES revisions(id) ON DELETE CASCADE,
+        position INTEGER NOT NULL,
+        utf8_offset INTEGER NOT NULL CHECK (utf8_offset >= 0),
+        removed TEXT NOT NULL,
+        inserted TEXT NOT NULL,
+        PRIMARY KEY (revision_id, position)
+      );
+
+      CREATE TABLE IF NOT EXISTS messages (
+        seq INTEGER PRIMARY KEY AUTOINCREMENT,
+        id TEXT NOT NULL UNIQUE,
+        document_id TEXT NOT NULL REFERENCES documents(id) ON DELETE CASCADE,
+        from_writer INTEGER NOT NULL CHECK (from_writer IN (0, 1)),
+        text TEXT NOT NULL,
+        proposal_base_id TEXT,
+        proposal_edit_count INTEGER,
+        CHECK (
+          (proposal_base_id IS NULL AND proposal_edit_count IS NULL)
+          OR
+          (proposal_base_id IS NOT NULL AND proposal_edit_count > 0)
+        ),
+        FOREIGN KEY (document_id, proposal_base_id) REFERENCES revisions(document_id, id)
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_messages_doc_seq ON messages(document_id, seq);
+
+      CREATE TABLE IF NOT EXISTS proposal_edits (
+        message_id TEXT NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+        position INTEGER NOT NULL,
+        utf8_offset INTEGER NOT NULL CHECK (utf8_offset >= 0),
+        removed TEXT NOT NULL,
+        inserted TEXT NOT NULL,
+        PRIMARY KEY (message_id, position)
+      );
+
+      CREATE TABLE IF NOT EXISTS app_state (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        active_document_id TEXT REFERENCES documents(id) ON DELETE SET NULL,
+        needs_purge INTEGER NOT NULL DEFAULT 0 CHECK (needs_purge IN (0, 1))
+      );
+      """)
+  }
+
+  private func migrateV2ToV3() throws {
+    try execute("PRAGMA foreign_keys = OFF;")
+    defer { try? execute("PRAGMA foreign_keys = ON;") }
+
+    try transaction {
+      try execute(
+        """
+        ALTER TABLE revisions RENAME TO _v2_revisions;
+        ALTER TABLE edits RENAME TO _v2_edits;
+        ALTER TABLE messages RENAME TO _v2_messages;
+        ALTER TABLE proposal_edits RENAME TO _v2_proposal_edits;
+        ALTER TABLE notebook_state RENAME TO _v2_notebook_state;
+        DROP INDEX IF EXISTS idx_revisions_parent;
+        """)
+
+      try createV3Schema()
+
+      let state: (head: String, text: String, needsPurge: Int64)? = try querySingle(
+        "SELECT head_id, text, needs_purge FROM _v2_notebook_state WHERE id = 1;"
+      ) { stmt in
+        let head = try columnText(stmt, 0)
+        let text = try columnText(stmt, 1)
+        let purge = sqlite3_column_int64(stmt, 2)
+        return (head, text, purge)
+      }
+
+      if let state {
+        let docID = UUID().uuidString
+        let timestamps: (minTS: Double, maxTS: Double)? = try querySingle(
+          "SELECT MIN(timestamp), MAX(timestamp) FROM _v2_revisions;"
+        ) { stmt in
+          guard sqlite3_column_type(stmt, 0) != SQLITE_NULL else {
+            let now = Date().timeIntervalSinceReferenceDate
+            return (now, now)
+          }
+          return (sqlite3_column_double(stmt, 0), sqlite3_column_double(stmt, 1))
+        }
+        let now = Date().timeIntervalSinceReferenceDate
+        let createdAt = timestamps?.minTS ?? now
+        let updatedAt = timestamps?.maxTS ?? createdAt
+
+        try withStatement(
+          """
+          INSERT INTO documents (id, title, head_id, text, created_at, updated_at, deleted_at)
+          VALUES (?, NULL, ?, ?, ?, ?, NULL);
+          """
+        ) { stmt in
+          try bindText(stmt, 1, docID)
+          try bindText(stmt, 2, state.head)
+          try bindText(stmt, 3, state.text)
+          try bindDouble(stmt, 4, createdAt)
+          try bindDouble(stmt, 5, updatedAt)
+          try stepDone(stmt)
+        }
+
+        try withStatement(
+          """
+          INSERT INTO revisions (seq, id, document_id, parent_id, timestamp, origin, edit_count)
+          SELECT seq, id, ?, parent_id, timestamp, origin, edit_count
+          FROM _v2_revisions
+          ORDER BY seq ASC;
+          """
+        ) { stmt in
+          try bindText(stmt, 1, docID)
+          try stepDone(stmt)
+        }
+
+        try execute(
+          """
+          INSERT INTO edits (revision_id, position, utf8_offset, removed, inserted)
+          SELECT revision_id, position, utf8_offset, removed, inserted
+          FROM _v2_edits;
+          """)
+
+        try withStatement(
+          """
+          INSERT INTO messages (seq, id, document_id, from_writer, text, proposal_base_id, proposal_edit_count)
+          SELECT seq, id, ?, from_writer, text, proposal_base_id, proposal_edit_count
+          FROM _v2_messages
+          ORDER BY seq ASC;
+          """
+        ) { stmt in
+          try bindText(stmt, 1, docID)
+          try stepDone(stmt)
+        }
+
+        try execute(
+          """
+          INSERT INTO proposal_edits (message_id, position, utf8_offset, removed, inserted)
+          SELECT message_id, position, utf8_offset, removed, inserted
+          FROM _v2_proposal_edits;
+          """)
+
+        try withStatement(
+          "INSERT INTO app_state (id, active_document_id, needs_purge) VALUES (1, ?, ?);"
+        ) { stmt in
+          try bindText(stmt, 1, docID)
+          try bindInt64(stmt, 2, state.needsPurge)
+          try stepDone(stmt)
+        }
+      } else {
+        let leftover =
+          try tableRowCount("_v2_revisions")
+          + tableRowCount("_v2_edits")
+          + tableRowCount("_v2_messages")
+          + tableRowCount("_v2_proposal_edits")
+        guard leftover == 0 else { throw NotebookError.invalidHistory }
+      }
+
+      try execute(
+        """
+        DROP TABLE _v2_proposal_edits;
+        DROP TABLE _v2_messages;
+        DROP TABLE _v2_notebook_state;
+        DROP TABLE _v2_edits;
+        DROP TABLE _v2_revisions;
+        PRAGMA user_version = \(Self.schemaVersion);
+        """)
+
+      let fkViolation = try querySingle("PRAGMA foreign_key_check;") { _ in true } ?? false
+      guard !fkViolation else { throw NotebookError.invalidHistory }
     }
   }
 
   // MARK: - Row Operations
 
+  private func requireActiveDocumentID() throws -> UUID {
+    if let activeDocumentID { return activeDocumentID }
+    if let state = try readAppState(), let id = state.activeDocumentID {
+      activeDocumentID = id
+      return id
+    }
+    throw NotebookError.invalidHistory
+  }
+
+  private func readAppState() throws -> (activeDocumentID: UUID?, needsPurge: Bool)? {
+    try querySingle("SELECT active_document_id, needs_purge FROM app_state WHERE id = 1;") {
+      stmt in
+      let activeID: UUID?
+      if let raw = columnOptionalText(stmt, 0) {
+        guard let parsed = UUID(uuidString: raw) else { throw NotebookError.invalidHistory }
+        activeID = parsed
+      } else {
+        activeID = nil
+      }
+      let purgeValue = sqlite3_column_int64(stmt, 1)
+      guard purgeValue == 0 || purgeValue == 1 else { throw NotebookError.invalidHistory }
+      return (activeID, purgeValue == 1)
+    }
+  }
+
+  private func isActiveDocument(_ id: UUID) throws -> Bool {
+    try querySingle(
+      "SELECT 1 FROM documents WHERE id = ? AND deleted_at IS NULL;",
+      bind: { stmt in try bindText(stmt, 1, id.uuidString) }
+    ) { _ in true } ?? false
+  }
+
+  private func mostRecentActiveDocumentID() throws -> UUID? {
+    try querySingle(
+      "SELECT id FROM documents WHERE deleted_at IS NULL ORDER BY updated_at DESC, created_at DESC LIMIT 1;"
+    ) { stmt in
+      let raw = try columnText(stmt, 0)
+      guard let id = UUID(uuidString: raw) else { throw NotebookError.invalidHistory }
+      return id
+    }
+  }
+
+  private func assertActiveDocumentHead(_ expectedHead: UUID, documentID: UUID) throws {
+    let actualHead: String? = try querySingle(
+      "SELECT head_id FROM documents WHERE id = ? AND deleted_at IS NULL;",
+      bind: { stmt in try bindText(stmt, 1, documentID.uuidString) }
+    ) { stmt in
+      try columnText(stmt, 0)
+    }
+    guard actualHead == expectedHead.uuidString else {
+      throw NotebookError.invalidHistory
+    }
+  }
+
+  private func filterTrashedDocumentIDs(_ candidateIDs: [UUID]) throws -> [UUID] {
+    var seen: Set<UUID> = []
+    var matching: [UUID] = []
+    for id in candidateIDs where seen.insert(id).inserted {
+      let isTrashed: Bool = try querySingle(
+        "SELECT 1 FROM documents WHERE id = ? AND deleted_at IS NOT NULL;",
+        bind: { stmt in try bindText(stmt, 1, id.uuidString) }
+      ) { _ in true } ?? false
+      if isTrashed {
+        matching.append(id)
+      }
+    }
+    return matching
+  }
+
+  private func queryTrashedDocumentIDs(olderThan cutoff: Date?) throws -> [UUID] {
+    var ids: [UUID] = []
+    if let cutoff {
+      try queryEach(
+        "SELECT id FROM documents WHERE deleted_at IS NOT NULL AND deleted_at <= ?;",
+        bind: { stmt in try bindDouble(stmt, 1, cutoff.timeIntervalSinceReferenceDate) }
+      ) { stmt in
+        let raw = try columnText(stmt, 0)
+        guard let id = UUID(uuidString: raw) else { throw NotebookError.invalidHistory }
+        ids.append(id)
+      }
+    } else {
+      try queryEach("SELECT id FROM documents WHERE deleted_at IS NOT NULL;") { stmt in
+        let raw = try columnText(stmt, 0)
+        guard let id = UUID(uuidString: raw) else { throw NotebookError.invalidHistory }
+        ids.append(id)
+      }
+    }
+    return ids
+  }
+
+  private func parseDocumentSummary(_ stmt: OpaquePointer) throws -> DocumentSummary {
+    let idString = try columnText(stmt, 0)
+    guard let id = UUID(uuidString: idString) else { throw NotebookError.invalidHistory }
+    let customTitle = columnOptionalText(stmt, 1)
+    let text = try columnText(stmt, 2)
+    let createdAt = Date(timeIntervalSinceReferenceDate: sqlite3_column_double(stmt, 3))
+    let updatedAt = Date(timeIntervalSinceReferenceDate: sqlite3_column_double(stmt, 4))
+    let deletedAt: Date? =
+      sqlite3_column_type(stmt, 5) == SQLITE_NULL
+      ? nil
+      : Date(timeIntervalSinceReferenceDate: sqlite3_column_double(stmt, 5))
+    let revisionCount = Int(sqlite3_column_int64(stmt, 6))
+    let messageCount = Int(sqlite3_column_int64(stmt, 7))
+    let hasCustom = DocumentSummary.normalizedTitle(customTitle) != nil
+    let derived = DocumentSummary.deriveTitleAndSubtitle(from: text, hasCustomTitle: hasCustom)
+    return DocumentSummary(
+      id: id,
+      customTitle: customTitle,
+      autoTitle: derived.autoTitle,
+      subtitlePreview: derived.subtitlePreview,
+      isTextEmpty: text.isEmpty,
+      createdAt: createdAt,
+      updatedAt: updatedAt,
+      deletedAt: deletedAt,
+      revisionCount: revisionCount,
+      messageCount: messageCount)
+  }
+
   private func clearAllTables() throws {
+    try execute("DELETE FROM app_state;")
     try execute("DELETE FROM proposal_edits;")
     try execute("DELETE FROM messages;")
-    try execute("DELETE FROM notebook_state;")
+    try execute("UPDATE documents SET head_id = NULL;")
     try execute("DELETE FROM edits;")
     try execute("UPDATE revisions SET parent_id = NULL;")
     try execute("DELETE FROM revisions;")
+    try execute("DELETE FROM documents;")
   }
 
-  private func insertNotebookContents(_ book: Notebook, needsPurge: Bool) throws {
-    for revision in book.revisions {
-      try insertRevision(revision)
+  private func deleteDocumentRows(id documentID: UUID) throws {
+    try withStatement("DELETE FROM messages WHERE document_id = ?;") { stmt in
+      try bindText(stmt, 1, documentID.uuidString)
+      try stepDone(stmt)
     }
-    try insertState(head: book.head, text: book.text, needsPurge: needsPurge)
-    for message in book.messages {
-      try insertMessage(message)
+    try withStatement("UPDATE documents SET head_id = NULL WHERE id = ?;") { stmt in
+      try bindText(stmt, 1, documentID.uuidString)
+      try stepDone(stmt)
+    }
+    try withStatement("UPDATE revisions SET parent_id = NULL WHERE document_id = ?;") { stmt in
+      try bindText(stmt, 1, documentID.uuidString)
+      try stepDone(stmt)
+    }
+    try withStatement("DELETE FROM revisions WHERE document_id = ?;") { stmt in
+      try bindText(stmt, 1, documentID.uuidString)
+      try stepDone(stmt)
+    }
+    try withStatement("DELETE FROM documents WHERE id = ?;") { stmt in
+      try bindText(stmt, 1, documentID.uuidString)
+      try stepDone(stmt)
     }
   }
 
-  private func insertRevision(_ revision: Revision) throws {
+  private func insertDocument(
+    id documentID: UUID,
+    book: Notebook,
+    title: String?,
+    createdAt: Date,
+    updatedAt: Date,
+    deletedAt: Date?
+  ) throws {
     try withStatement(
-      "INSERT INTO revisions (id, parent_id, timestamp, origin, edit_count) VALUES (?, ?, ?, ?, ?);"
+      """
+      INSERT INTO documents (id, title, head_id, text, created_at, updated_at, deleted_at)
+      VALUES (?, ?, NULL, ?, ?, ?, ?);
+      """
     ) { stmt in
-      try bindText(stmt, 1, revision.id.uuidString)
-      if let parent = revision.parent {
-        try bindText(stmt, 2, parent.uuidString)
+      try bindText(stmt, 1, documentID.uuidString)
+      if let title {
+        try bindText(stmt, 2, title)
       } else {
         try bindNull(stmt, 2)
       }
-      try bindDouble(stmt, 3, revision.date.timeIntervalSinceReferenceDate)
-      try bindText(stmt, 4, revision.origin.rawValue)
-      try bindInt64(stmt, 5, Int64(revision.edits.count))
+      try bindText(stmt, 3, book.text)
+      try bindDouble(stmt, 4, createdAt.timeIntervalSinceReferenceDate)
+      try bindDouble(stmt, 5, updatedAt.timeIntervalSinceReferenceDate)
+      if let deletedAt {
+        try bindDouble(stmt, 6, deletedAt.timeIntervalSinceReferenceDate)
+      } else {
+        try bindNull(stmt, 6)
+      }
+      try stepDone(stmt)
+    }
+
+    for revision in book.revisions {
+      try insertRevision(revision, documentID: documentID)
+    }
+
+    try withStatement("UPDATE documents SET head_id = ? WHERE id = ?;") { stmt in
+      try bindText(stmt, 1, book.head.uuidString)
+      try bindText(stmt, 2, documentID.uuidString)
+      try stepDone(stmt)
+    }
+
+    for message in book.messages {
+      try insertMessage(message, documentID: documentID)
+    }
+  }
+
+  private func insertRevision(_ revision: Revision, documentID: UUID) throws {
+    try withStatement(
+      """
+      INSERT INTO revisions (id, document_id, parent_id, timestamp, origin, edit_count)
+      VALUES (?, ?, ?, ?, ?, ?);
+      """
+    ) { stmt in
+      try bindText(stmt, 1, revision.id.uuidString)
+      try bindText(stmt, 2, documentID.uuidString)
+      if let parent = revision.parent {
+        try bindText(stmt, 3, parent.uuidString)
+      } else {
+        try bindNull(stmt, 3)
+      }
+      try bindDouble(stmt, 4, revision.date.timeIntervalSinceReferenceDate)
+      try bindText(stmt, 5, revision.origin.rawValue)
+      try bindInt64(stmt, 6, Int64(revision.edits.count))
       try stepDone(stmt)
     }
 
@@ -448,46 +1381,95 @@ final class NotebookDatabase {
     }
   }
 
-  private func insertState(head: UUID, text: String, needsPurge: Bool) throws {
+  private func updateDocumentState(
+    documentID: UUID,
+    head: UUID,
+    text: String,
+    updatedAt: Date
+  ) throws {
     try withStatement(
-      "INSERT INTO notebook_state (id, head_id, text, needs_purge) VALUES (1, ?, ?, ?);"
+      "UPDATE documents SET head_id = ?, text = ?, updated_at = ? WHERE id = ? AND deleted_at IS NULL;"
     ) { stmt in
       try bindText(stmt, 1, head.uuidString)
       try bindText(stmt, 2, text)
-      try bindInt64(stmt, 3, needsPurge ? 1 : 0)
-      try stepDone(stmt)
-    }
-  }
-
-  private func updateState(head: UUID, text: String) throws {
-    try withStatement("UPDATE notebook_state SET head_id = ?, text = ? WHERE id = 1;") { stmt in
-      try bindText(stmt, 1, head.uuidString)
-      try bindText(stmt, 2, text)
+      try bindDouble(stmt, 3, updatedAt.timeIntervalSinceReferenceDate)
+      try bindText(stmt, 4, documentID.uuidString)
       try stepDone(stmt)
     }
     guard sqlite3_changes(db) == 1 else { throw NotebookError.invalidHistory }
   }
 
-  private func insertMessage(_ message: Message) throws {
+  private func touchDocument(documentID: UUID, updatedAt: Date) throws {
+    try withStatement(
+      "UPDATE documents SET updated_at = ? WHERE id = ? AND deleted_at IS NULL;"
+    ) { stmt in
+      try bindDouble(stmt, 1, updatedAt.timeIntervalSinceReferenceDate)
+      try bindText(stmt, 2, documentID.uuidString)
+      try stepDone(stmt)
+    }
+    guard sqlite3_changes(db) == 1 else { throw NotebookError.invalidHistory }
+  }
+
+  private func upsertAppState(activeDocumentID: UUID?, needsPurge: Bool) throws {
+    try withStatement(
+      """
+      INSERT INTO app_state (id, active_document_id, needs_purge)
+      VALUES (1, ?, ?)
+      ON CONFLICT(id) DO UPDATE SET
+        active_document_id = excluded.active_document_id,
+        needs_purge = excluded.needs_purge;
+      """
+    ) { stmt in
+      if let activeDocumentID {
+        try bindText(stmt, 1, activeDocumentID.uuidString)
+      } else {
+        try bindNull(stmt, 1)
+      }
+      try bindInt64(stmt, 2, needsPurge ? 1 : 0)
+      try stepDone(stmt)
+    }
+  }
+
+  private func ensureAppStateRowExists() throws {
+    try execute(
+      "INSERT OR IGNORE INTO app_state (id, active_document_id, needs_purge) VALUES (1, NULL, 0);")
+  }
+
+  private func setActiveDocumentID(_ documentID: UUID) throws {
+    try transaction {
+      try upsertAppState(activeDocumentID: documentID, needsPurge: needsPurge)
+    }
+  }
+
+  private func setNeedsPurgeFlag(_ flag: Bool) throws {
+    try ensureAppStateRowExists()
+    try withStatement("UPDATE app_state SET needs_purge = ? WHERE id = 1;") { stmt in
+      try bindInt64(stmt, 1, flag ? 1 : 0)
+      try stepDone(stmt)
+    }
+  }
+
+  private func insertMessage(_ message: Message, documentID: UUID) throws {
     if let proposal = message.proposal, proposal.edits.isEmpty {
       throw NotebookError.invalidHistory
     }
     try withStatement(
       """
       INSERT INTO messages (
-        id, from_writer, text, proposal_base_id, proposal_edit_count
-      ) VALUES (?, ?, ?, ?, ?);
+        id, document_id, from_writer, text, proposal_base_id, proposal_edit_count
+      ) VALUES (?, ?, ?, ?, ?, ?);
       """
     ) { stmt in
       try bindText(stmt, 1, message.id.uuidString)
-      try bindInt64(stmt, 2, message.fromWriter ? 1 : 0)
-      try bindText(stmt, 3, message.text)
+      try bindText(stmt, 2, documentID.uuidString)
+      try bindInt64(stmt, 3, message.fromWriter ? 1 : 0)
+      try bindText(stmt, 4, message.text)
       if let proposal = message.proposal {
-        try bindText(stmt, 4, proposal.base.uuidString)
-        try bindInt64(stmt, 5, Int64(proposal.edits.count))
+        try bindText(stmt, 5, proposal.base.uuidString)
+        try bindInt64(stmt, 6, Int64(proposal.edits.count))
       } else {
-        try bindNull(stmt, 4)
         try bindNull(stmt, 5)
+        try bindNull(stmt, 6)
       }
       try stepDone(stmt)
     }
@@ -517,7 +1499,7 @@ final class NotebookDatabase {
     do { try execute("VACUUM;") } catch { firstError = firstError ?? error }
     do { try truncateWAL() } catch { firstError = firstError ?? error }
     if let firstError { throw firstError }
-    try execute("UPDATE notebook_state SET needs_purge = 0 WHERE id = 1;")
+    try setNeedsPurgeFlag(false)
     needsPurge = false
     try? truncateWAL()
   }
@@ -584,8 +1566,13 @@ final class NotebookDatabase {
     return try body(stmt)
   }
 
-  private func querySingle<T>(_ sql: String, _ parse: (OpaquePointer) throws -> T) throws -> T? {
+  private func querySingle<T>(
+    _ sql: String,
+    bind: (OpaquePointer) throws -> Void = { _ in },
+    _ parse: (OpaquePointer) throws -> T
+  ) throws -> T? {
     try withStatement(sql) { stmt in
+      try bind(stmt)
       let code = sqlite3_step(stmt)
       switch code {
       case SQLITE_ROW:
@@ -598,8 +1585,13 @@ final class NotebookDatabase {
     }
   }
 
-  private func queryEach(_ sql: String, _ parse: (OpaquePointer) throws -> Void) throws {
+  private func queryEach(
+    _ sql: String,
+    bind: (OpaquePointer) throws -> Void = { _ in },
+    _ parse: (OpaquePointer) throws -> Void
+  ) throws {
     try withStatement(sql) { stmt in
+      try bind(stmt)
       while true {
         let code = sqlite3_step(stmt)
         switch code {

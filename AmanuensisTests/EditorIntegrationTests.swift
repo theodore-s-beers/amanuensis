@@ -560,6 +560,164 @@ final class EditorIntegrationTests: XCTestCase {
       reachedSettledHighlight,
       "Expected deferred highlight to settle inside focused viewport; frame=\(String(describing: textView.activeHighlightFrame)) bounds=\(textView.bounds)")
   }
+
+  // MARK: - 8. Multi-document switching, Trash, and in-flight request cancellation
+
+  func testMultiDocumentSwitchingCancelsInFlightRequestAndSyncsEditor() async throws {
+    final class RequestProbe: @unchecked Sendable {
+      private let lock = NSLock()
+      private var _started = false
+      private var _canceled = false
+      private var _followUpBody = ""
+
+      var started: Bool { lock.withLock { _started } }
+      var canceled: Bool { lock.withLock { _canceled } }
+      var followUpBody: String { lock.withLock { _followUpBody } }
+
+      func markStarted() { lock.withLock { _started = true } }
+      func markCanceled() { lock.withLock { _canceled = true } }
+      func recordFollowUp(_ body: String) { lock.withLock { _followUpBody = body } }
+    }
+
+    let doc1ID = try XCTUnwrap(fixture.store.activeDocumentID)
+    XCTAssertTrue(fixture.store.isActiveDocumentPristineBlank)
+    XCTAssertFalse(
+      fixture.store.createNewDocument(),
+      "New document must be a no-op on pristine blank draft")
+
+    fixture.focusEditor()
+    fixture.type("First draft")
+    fixture.assertConsistent(text: "First draft", selection: NSRange(location: 11, length: 0))
+    XCTAssertFalse(fixture.store.isActiveDocumentPristineBlank)
+
+    // Start an assistant request on doc 1 and wait until the transport has actually begun.
+    let probe = RequestProbe()
+    func waitAsync(timeout: TimeInterval = 2.0, until condition: () -> Bool) async -> Bool {
+      let deadline = Date().addingTimeInterval(timeout)
+      while Date() < deadline {
+        if condition() { return true }
+        try? await Task.sleep(for: .milliseconds(15))
+      }
+      return condition()
+    }
+
+    let started = fixture.store.sendAssistantMessage(
+      prompt: "Rewrite the whole article",
+      selection: NSRange(location: 0, length: 5),
+      provider: .openAI,
+      model: "gpt-4.1-mini",
+      key: "test-key",
+      transport: { request in
+        probe.markStarted()
+        do {
+          try await Task.sleep(for: .seconds(5))
+        } catch {
+          probe.markCanceled()
+          throw error
+        }
+        let response = HTTPURLResponse(
+          url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+        let body = Data(
+          #"{"choices":[{"message":{"role":"assistant","content":"Late reply"}}]}"#.utf8)
+        return (body, response)
+      })
+    XCTAssertTrue(started)
+    XCTAssertTrue(fixture.store.isSendingAssistantRequest)
+    let transportStarted = await waitAsync { probe.started }
+    XCTAssertTrue(
+      transportStarted,
+      "Expected mock transport to start before switching documents")
+
+    // Fail the new document's initial revision after the switch has begun.
+    try fixture.setWriterWriteFailureEnabled(true)
+    fixture.expectFailure {
+      XCTAssertFalse(fixture.store.createNewDocument())
+    }
+    try fixture.setWriterWriteFailureEnabled(false)
+    XCTAssertEqual(fixture.store.activeDocumentID, doc1ID)
+    XCTAssertTrue(fixture.store.isSendingAssistantRequest)
+    XCTAssertFalse(probe.canceled)
+
+    // Creating a new document cancels the in-flight request, records cancellation on doc 1,
+    // and clears the editor cleanly for doc 2.
+    XCTAssertTrue(fixture.store.createNewDocument())
+    fixture.settle()
+    let doc2ID = try XCTUnwrap(fixture.store.activeDocumentID)
+    XCTAssertNotEqual(doc2ID, doc1ID)
+    XCTAssertFalse(fixture.store.isSendingAssistantRequest)
+    XCTAssertTrue(fixture.store.book.messages.isEmpty)
+    fixture.assertConsistent(text: "", selection: NSRange(location: 0, length: 0))
+
+    let transportCanceled = await waitAsync { probe.canceled }
+    XCTAssertTrue(
+      transportCanceled,
+      "Expected in-flight transport to observe cancellation")
+    fixture.settle()
+    XCTAssertTrue(fixture.store.book.messages.isEmpty)
+
+    // Scoped clearConversation targeting doc 1 while doc 2 is active must be rejected.
+    XCTAssertFalse(fixture.store.clearConversation(for: doc1ID))
+
+    // Write into doc 2, select "Second", then switch back to doc 1 and verify the selection
+    // does not carry over asynchronously into doc 1.
+    fixture.focusEditor()
+    fixture.type("Second draft")
+    fixture.select(NSRange(location: 0, length: 6))
+    fixture.assertConsistent(text: "Second draft", selection: NSRange(location: 0, length: 6))
+    XCTAssertEqual(fixture.controller.activeSelectedText(in: fixture.store), "Second")
+
+    XCTAssertTrue(fixture.store.openDocument(doc1ID))
+    fixture.settle()
+    // Let any queued UIKit selection callback run before checking the assistant's selection.
+    await withCheckedContinuation { done in
+      DispatchQueue.main.async { done.resume() }
+    }
+    fixture.assertConsistent(text: "First draft", selection: NSRange(location: 0, length: 0))
+    XCTAssertNil(fixture.controller.activeSelectedText(in: fixture.store))
+    XCTAssertEqual(
+      fixture.store.book.messages.map(\.text),
+      ["Rewrite the whole article", AssistantClient.requestCanceledText])
+
+    // Sending a new prompt on doc 1 must NOT replay or merge the interrupted instruction.
+    let sentFollowUp = fixture.store.sendAssistantMessage(
+      prompt: "Only check my spelling",
+      selection: NSRange(location: 0, length: 0),
+      provider: .openAI,
+      model: "gpt-4.1-mini",
+      key: "test-key",
+      transport: { request in
+        probe.recordFollowUp(String(decoding: request.httpBody ?? Data(), as: UTF8.self))
+        let response = HTTPURLResponse(
+          url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+        let body = Data(
+          #"{"choices":[{"message":{"role":"assistant","content":"Looks clean."}}]}"#.utf8)
+        return (body, response)
+      })
+    XCTAssertTrue(sentFollowUp)
+    let followUpFinished = await waitAsync { !fixture.store.isSendingAssistantRequest }
+    XCTAssertTrue(
+      followUpFinished,
+      "Expected follow-up assistant request to complete")
+    XCTAssertTrue(probe.followUpBody.contains("Only check my spelling"))
+    XCTAssertFalse(probe.followUpBody.contains("Rewrite the whole article"))
+
+    // Moving active doc 1 to Trash switches to doc 2 and lists doc 1 in Trash.
+    XCTAssertTrue(fixture.store.moveDocumentToTrash(doc1ID))
+    fixture.settle()
+    XCTAssertEqual(fixture.store.activeDocumentID, doc2ID)
+    fixture.assertConsistent(text: "Second draft", selection: NSRange(location: 0, length: 0))
+    XCTAssertEqual(fixture.store.trashedDocuments.map(\.id), [doc1ID])
+
+    // Restore doc 1, re-trash it, and permanently delete it.
+    XCTAssertTrue(fixture.store.restoreDocumentFromTrash(doc1ID))
+    XCTAssertTrue(fixture.store.trashedDocuments.isEmpty)
+    XCTAssertEqual(Set(fixture.store.activeDocuments.map(\.id)), [doc1ID, doc2ID])
+
+    XCTAssertTrue(fixture.store.moveDocumentToTrash(doc1ID))
+    XCTAssertTrue(fixture.store.permanentlyDeleteTrashedDocument(doc1ID))
+    XCTAssertTrue(fixture.store.trashedDocuments.isEmpty)
+    XCTAssertEqual(fixture.store.activeDocuments.map(\.id), [doc2ID])
+  }
 }
 
 // MARK: - Reusable Test Fixture

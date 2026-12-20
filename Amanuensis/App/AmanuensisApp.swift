@@ -20,11 +20,16 @@ struct AmanuensisApp: App {
 @MainActor
 final class EditorStore: ObservableObject {
   @Published private(set) var book = Notebook()
+  @Published private(set) var activeDocumentID: UUID?
+  @Published private(set) var activeDocumentSummary: DocumentSummary?
+  @Published private(set) var activeDocuments: [DocumentSummary] = []
+  @Published private(set) var trashedDocuments: [DocumentSummary] = []
   @Published var error: String?
   @Published var locked = false
   @Published private(set) var assistantStatus: String?
   @Published private(set) var needsDataPurge = false
   @Published private(set) var conversationGeneration = 0
+  @Published private(set) var documentSwitchGeneration = 0
 
   private var database: NotebookDatabase?
   private var redoTrail: [UUID: UUID] = [:]
@@ -37,6 +42,21 @@ final class EditorStore: ObservableObject {
   var canRedo: Bool { !book.children.isEmpty }
   var isSendingAssistantRequest: Bool { assistantStatus != nil }
 
+  var activeDocumentCustomTitle: String? { activeDocumentSummary?.customTitle }
+  var activeDocumentAutoTitle: String {
+    DocumentSummary.derivedTitle(from: book.text) ?? "Untitled"
+  }
+  var activeDocumentDisplayTitle: String {
+    DocumentSummary.normalizedTitle(activeDocumentSummary?.customTitle)
+      ?? activeDocumentAutoTitle
+  }
+  var isActiveDocumentPristineBlank: Bool {
+    DocumentSummary.normalizedTitle(activeDocumentSummary?.customTitle) == nil
+      && book.text.isEmpty
+      && book.revisions.count <= 1
+      && book.messages.isEmpty
+  }
+
   init(directory: URL = URL.applicationSupportDirectory) {
     let databaseURL = directory.appending(path: "notebook.sqlite")
     let legacyJSONURL = directory.appending(path: "notebook.json")
@@ -45,7 +65,9 @@ final class EditorStore: ObservableObject {
         url: databaseURL, migratingLegacyJSON: legacyJSONURL)
       self.database = database
       book = loaded
+      activeDocumentID = database.activeDocumentID
       needsDataPurge = database.needsPurge
+      refreshLibrary()
     } catch {
       self.error = error.localizedDescription
       locked = true
@@ -55,6 +77,201 @@ final class EditorStore: ObservableObject {
   func close() {
     abortActiveAssistantRequest()
     database = nil
+  }
+
+  func refreshLibrary() {
+    guard !locked, let database else { return }
+    do {
+      activeDocuments = try database.listDocuments(trashed: false)
+      trashedDocuments = try database.listDocuments(trashed: true)
+      if let activeDocumentID {
+        activeDocumentSummary =
+          activeDocuments.first { $0.id == activeDocumentID }
+          ?? (try? database.documentSummary(for: activeDocumentID))
+      } else {
+        activeDocumentSummary = nil
+      }
+      needsDataPurge = database.needsPurge
+    } catch {
+      self.error = error.localizedDescription
+    }
+  }
+
+  func refreshActiveDocumentSummary() {
+    guard !locked, let database, let activeDocumentID else { return }
+    do {
+      let updated = try database.documentSummary(for: activeDocumentID)
+      activeDocumentSummary = updated
+      if let index = activeDocuments.firstIndex(where: { $0.id == activeDocumentID }) {
+        activeDocuments[index] = updated
+        activeDocuments.sort {
+          if $0.updatedAt != $1.updatedAt { return $0.updatedAt > $1.updatedAt }
+          return $0.createdAt > $1.createdAt
+        }
+      }
+      needsDataPurge = database.needsPurge
+    } catch {
+      self.error = error.localizedDescription
+    }
+  }
+
+  func refreshLibraryPurgingExpiredTrash(now: Date = Date()) {
+    guard !locked, let database else { return }
+    _ = try? database.purgeExpiredTrash(now: now)
+    refreshLibrary()
+  }
+
+  func searchActiveDocumentIDs(query: String) -> Set<UUID>? {
+    let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty else { return nil }
+    guard !locked, let database else { return [] }
+    do {
+      return try database.searchActiveDocumentIDs(query: trimmed)
+    } catch {
+      self.error = error.localizedDescription
+      return []
+    }
+  }
+
+  @discardableResult
+  func createNewDocument() -> Bool {
+    guard !locked, let database else { return false }
+    guard !isActiveDocumentPristineBlank else { return false }
+    let cancellation =
+      activeRequest != nil
+      ? Message(fromWriter: false, text: AssistantClient.requestCanceledText)
+      : nil
+    do {
+      let (docID, fresh) = try database.createDocument(
+        title: nil, activate: true, cancellationMessage: cancellation)
+      abortActiveAssistantRequest()
+      book = fresh
+      activeDocumentID = docID
+      resetPerDocumentEditorState()
+      refreshLibrary()
+      return true
+    } catch {
+      self.error = error.localizedDescription
+      return false
+    }
+  }
+
+  @discardableResult
+  func openDocument(_ id: UUID) -> Bool {
+    guard !locked, let database else { return false }
+    if id == activeDocumentID { return true }
+    let cancellation =
+      activeRequest != nil
+      ? Message(fromWriter: false, text: AssistantClient.requestCanceledText)
+      : nil
+    do {
+      let loaded = try database.openDocument(id, cancellationMessage: cancellation)
+      abortActiveAssistantRequest()
+      book = loaded
+      activeDocumentID = id
+      resetPerDocumentEditorState()
+      refreshLibrary()
+      return true
+    } catch {
+      self.error = error.localizedDescription
+      return false
+    }
+  }
+
+  @discardableResult
+  func renameDocument(_ id: UUID, title: String?) -> Bool {
+    guard !locked, let database else { return false }
+    do {
+      try database.renameDocument(id, title: title)
+      refreshLibrary()
+      return true
+    } catch {
+      self.error = error.localizedDescription
+      return false
+    }
+  }
+
+  @discardableResult
+  func moveDocumentToTrash(_ id: UUID) -> Bool {
+    guard !locked, let database else { return false }
+    let trashingActive = (id == activeDocumentID)
+    let cancellation =
+      (trashingActive && activeRequest != nil)
+      ? Message(fromWriter: false, text: AssistantClient.requestCanceledText)
+      : nil
+    do {
+      let switched = try database.trashDocument(id, cancellationMessage: cancellation)
+      if let switched {
+        abortActiveAssistantRequest()
+        book = switched.activeBook
+        activeDocumentID = switched.activeID
+        resetPerDocumentEditorState()
+      }
+      refreshLibrary()
+      return true
+    } catch {
+      self.error = error.localizedDescription
+      return false
+    }
+  }
+
+  @discardableResult
+  func restoreDocumentFromTrash(_ id: UUID) -> Bool {
+    guard !locked, let database else { return false }
+    do {
+      try database.restoreDocumentFromTrash(id)
+      refreshLibrary()
+      return true
+    } catch {
+      self.error = error.localizedDescription
+      return false
+    }
+  }
+
+  @discardableResult
+  func permanentlyDeleteTrashedDocument(_ id: UUID) -> Bool {
+    guard !locked, let database else { return false }
+    do {
+      try database.permanentlyDeleteTrashedDocument(id)
+      needsDataPurge = database.needsPurge
+      refreshLibrary()
+      return true
+    } catch {
+      needsDataPurge = database.needsPurge
+      refreshLibrary()
+      self.error = error.localizedDescription
+      return false
+    }
+  }
+
+  @discardableResult
+  func emptyTrash(documentIDs: [UUID]? = nil) -> Bool {
+    guard !locked, let database else { return false }
+    do {
+      _ = try database.emptyTrash(documentIDs: documentIDs)
+      needsDataPurge = database.needsPurge
+      refreshLibrary()
+      return true
+    } catch {
+      needsDataPurge = database.needsPurge
+      refreshLibrary()
+      self.error = error.localizedDescription
+      return false
+    }
+  }
+
+  func purgeExpiredTrashIfNeeded(now: Date = Date()) {
+    guard !locked, let database else { return }
+    do {
+      let purged = try database.purgeExpiredTrash(now: now)
+      needsDataPurge = database.needsPurge
+      if purged > 0 {
+        refreshLibrary()
+      }
+    } catch {
+      needsDataPurge = database.needsPurge
+      refreshLibrary()
+    }
   }
 
   @discardableResult
@@ -145,6 +362,7 @@ final class EditorStore: ObservableObject {
     guard !isSendingAssistantRequest else { return false }
     guard appendMessage(Message(fromWriter: true, text: prompt)) else { return false }
     let requestBook = book
+    let targetDocumentID = activeDocumentID
     let generation = conversationGeneration
     let requestID = UUID()
     activeRequestID = requestID
@@ -171,12 +389,20 @@ final class EditorStore: ObservableObject {
             }
           })
         try Task.checkCancellation()
-        guard let self, self.conversationGeneration == generation else { return }
+        guard
+          let self,
+          self.conversationGeneration == generation,
+          self.activeDocumentID == targetDocumentID
+        else { return }
         self.appendMessage(reply)
       } catch {
-        guard let self, self.conversationGeneration == generation else { return }
+        guard
+          let self,
+          self.conversationGeneration == generation,
+          self.activeDocumentID == targetDocumentID
+        else { return }
         if error is CancellationError || Task.isCancelled {
-          self.appendMessage(Message(fromWriter: false, text: "Request canceled."))
+          self.appendMessage(Message(fromWriter: false, text: AssistantClient.requestCanceledText))
         } else {
           self.error = error.localizedDescription
         }
@@ -197,21 +423,33 @@ final class EditorStore: ObservableObject {
     assistantStatus = nil
   }
 
+  private func resetPerDocumentEditorState() {
+    redoTrail.removeAll()
+    preEditCursorUTF8.removeAll()
+    postEditCursorUTF8.removeAll()
+    documentSwitchGeneration += 1
+  }
+
   @discardableResult
-  func clearConversation() -> Bool {
+  func clearConversation(for expectedDocumentID: UUID? = nil) -> Bool {
     guard !locked, let database else { return false }
+    if let expectedDocumentID, expectedDocumentID != activeDocumentID {
+      return false
+    }
     abortActiveAssistantRequest()
     var next = book
     do {
       try database.clearMessages(in: &next)
       book = next
       needsDataPurge = database.needsPurge
+      refreshLibrary()
       return true
     } catch {
       if next.messages.isEmpty {
         book = next
       }
       needsDataPurge = database.needsPurge
+      refreshLibrary()
       self.error = error.localizedDescription
       return false
     }
@@ -240,19 +478,19 @@ final class EditorStore: ObservableObject {
     do {
       try database.reset(in: &next)
       book = next
+      activeDocumentID = database.activeDocumentID
       needsDataPurge = database.needsPurge
-      redoTrail.removeAll()
-      preEditCursorUTF8.removeAll()
-      postEditCursorUTF8.removeAll()
+      resetPerDocumentEditorState()
+      refreshLibrary()
       return true
     } catch {
       if next.head != previousHead {
         book = next
-        redoTrail.removeAll()
-        preEditCursorUTF8.removeAll()
-        postEditCursorUTF8.removeAll()
+        activeDocumentID = database.activeDocumentID
+        resetPerDocumentEditorState()
       }
       needsDataPurge = database.needsPurge
+      refreshLibrary()
       self.error = error.localizedDescription
       return false
     }

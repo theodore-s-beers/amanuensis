@@ -6,11 +6,16 @@ struct Workspace: View {
   @StateObject private var editor: DocumentEditorController
   @AppStorage("provider") private var provider = Provider.openAI.rawValue
   @State private var draft = ""
+  @State private var draftDocumentID: UUID?
+  @State private var draftsByDocument: [UUID: String] = [:]
   @State private var page: Page = .split
+  @State private var documents = false
   @State private var settings = false
   @State private var history = false
-  @State private var clearingConversation = false
-  @State private var deleting = false
+  @State private var renamingTarget: DocumentActionTarget?
+  @State private var renameText = ""
+  @State private var clearingConversationTarget: DocumentActionTarget?
+  @State private var trashingTarget: DocumentActionTarget?
   @State private var previewedProposal: PreviewedProposal?
   @State private var conversationAtBottom = true
   @FocusState private var assistantFocused: Bool
@@ -20,6 +25,12 @@ struct Workspace: View {
   init(store: EditorStore, editor: DocumentEditorController? = nil) {
     self.store = store
     _editor = StateObject(wrappedValue: editor ?? DocumentEditorController())
+    _draftDocumentID = State(initialValue: store.activeDocumentID)
+  }
+
+  private struct DocumentActionTarget: Identifiable, Equatable {
+    let id: UUID
+    let title: String
   }
 
   private enum Page: String, CaseIterable {
@@ -160,11 +171,24 @@ struct Workspace: View {
         ToolbarItem(placement: .topBarLeading) {
           Button {
             guard editor.commitCompositionIfNeeded() else { return }
-            settings = true
+            documents = true
           } label: {
-            Image(systemName: "gearshape")
-              .accessibilityLabel("Assistant settings")
+            Image(systemName: "folder")
+              .accessibilityLabel("Documents")
           }
+        }
+        if #available(iOS 26.0, *) {
+          ToolbarSpacer(.fixed, placement: .topBarLeading)
+        }
+        ToolbarItem(placement: .topBarLeading) {
+          Button {
+            guard editor.commitCompositionIfNeeded() else { return }
+            store.createNewDocument()
+          } label: {
+            Image(systemName: "square.and.pencil")
+              .accessibilityLabel("New document")
+          }
+          .disabled(store.isActiveDocumentPristineBlank && !editor.hasMarkedText)
         }
         if page != .assistant {
           ToolbarItem(placement: .topBarTrailing) {
@@ -187,6 +211,9 @@ struct Workspace: View {
         }
       }
       .disabled(store.locked)
+      .sheet(isPresented: $documents) {
+        DocumentsView(store: store)
+      }
       .sheet(isPresented: $settings) {
         SettingsView(provider: Provider(rawValue: provider) ?? .openAI)
       }
@@ -202,31 +229,93 @@ struct Workspace: View {
           previewedProposal = nil
         }
       }
+      .onChange(of: draft) { _, newValue in
+        guard let currentID = draftDocumentID ?? store.activeDocumentID else { return }
+        if newValue.isEmpty {
+          draftsByDocument.removeValue(forKey: currentID)
+        } else {
+          draftsByDocument[currentID] = newValue
+        }
+      }
+      .onChange(of: store.documentSwitchGeneration) { _, _ in
+        if let previousID = draftDocumentID {
+          if !draft.isEmpty {
+            draftsByDocument[previousID] = draft
+          } else {
+            draftsByDocument.removeValue(forKey: previousID)
+          }
+        }
+        pruneDraftsForDeletedDocuments()
+        let nextID = store.activeDocumentID
+        draftDocumentID = nextID
+        draft = nextID.flatMap { draftsByDocument[$0] } ?? ""
+        editor.resetCursor(for: store.book.head)
+        editor.documentFocused = false
+        assistantFocused = false
+        previewedProposal = nil
+        renamingTarget = nil
+        clearingConversationTarget = nil
+        trashingTarget = nil
+        conversationAtBottom = true
+      }
+      .onChange(of: store.trashedDocuments.map(\.id)) { _, _ in
+        pruneDraftsForDeletedDocuments()
+      }
+      .alert(
+        "Rename document",
+        isPresented: Binding(
+          get: { renamingTarget != nil },
+          set: { if !$0 { renamingTarget = nil } })
+      ) {
+        TextField(renamingTarget?.title ?? "Untitled", text: $renameText)
+        Button("Cancel", role: .cancel) {
+          renamingTarget = nil
+        }
+        Button("Save") {
+          if let target = renamingTarget {
+            store.renameDocument(target.id, title: renameText)
+          }
+          renamingTarget = nil
+        }
+      } message: {
+        Text("Leave blank to derive the title from the document.")
+      }
       .confirmationDialog(
-        "Clear the assistant conversation? Your document and revision history will not be affected.",
-        isPresented: $clearingConversation, titleVisibility: .visible
+        "Clear the assistant conversation for “\(clearingConversationTarget?.title ?? "this document")”? Your document and revision history will not be affected.",
+        isPresented: Binding(
+          get: { clearingConversationTarget != nil },
+          set: { if !$0 { clearingConversationTarget = nil } }),
+        titleVisibility: .visible
       ) {
         Button("Clear conversation", role: .destructive) {
-          store.clearConversation()
+          if let target = clearingConversationTarget {
+            store.clearConversation(for: target.id)
+          }
+          clearingConversationTarget = nil
         }
       }
       .confirmationDialog(
-        "Permanently delete this document, every revision, and its conversation?",
-        isPresented: $deleting, titleVisibility: .visible
+        "Move “\(trashingTarget?.title ?? "this document")” to Trash?",
+        isPresented: Binding(
+          get: { trashingTarget != nil },
+          set: { if !$0 { trashingTarget = nil } }),
+        titleVisibility: .visible
       ) {
-        Button("Delete permanently", role: .destructive) {
-          let previousHead = store.book.head
-          store.reset()
-          if store.book.head != previousHead {
-            editor.resetCursor(for: store.book.head)
-            draft = ""
+        Button("Move to Trash", role: .destructive) {
+          if let target = trashingTarget, target.id == store.activeDocumentID {
+            store.moveDocumentToTrash(target.id)
           }
+          trashingTarget = nil
         }
+      } message: {
+        Text(
+          "You can restore it from Trash for \(NotebookDatabase.trashRetentionDays) days before it is permanently deleted."
+        )
       }
       .alert(
         "Amanuensis",
         isPresented: Binding(
-          get: { store.error != nil && previewedProposal == nil },
+          get: { store.error != nil && previewedProposal == nil && !documents },
           set: { if !$0 { store.error = nil } })
       ) {
         Button("OK") { store.error = nil }
@@ -266,6 +355,11 @@ struct Workspace: View {
         guard editor.commitCompositionIfNeeded() else { return }
         history = true
       }
+      Button("Rename document", systemImage: "pencil") {
+        guard editor.commitCompositionIfNeeded(), let id = store.activeDocumentID else { return }
+        renameText = store.activeDocumentCustomTitle ?? ""
+        renamingTarget = DocumentActionTarget(id: id, title: store.activeDocumentAutoTitle)
+      }
       Divider()
       if store.needsDataPurge {
         Button("Finish purging deleted data", systemImage: "eraser") {
@@ -274,11 +368,15 @@ struct Workspace: View {
         .disabled(sending)
       }
       Button("Clear conversation", systemImage: "eraser", role: .destructive) {
-        clearingConversation = true
+        guard let id = store.activeDocumentID else { return }
+        clearingConversationTarget = DocumentActionTarget(
+          id: id, title: store.activeDocumentDisplayTitle)
       }
       .disabled(sending || store.book.messages.isEmpty)
-      Button("Delete document and history", role: .destructive) { deleting = true }
-        .disabled(sending)
+      Button("Move to Trash", systemImage: "trash", role: .destructive) {
+        guard editor.commitCompositionIfNeeded(), let id = store.activeDocumentID else { return }
+        trashingTarget = DocumentActionTarget(id: id, title: store.activeDocumentDisplayTitle)
+      }
     } label: {
       Image(systemName: "ellipsis.circle").accessibilityLabel("Document options")
     }
@@ -290,6 +388,15 @@ struct Workspace: View {
       assistantFocused = false
     }
     .fontWeight(.semibold)
+  }
+
+  private func pruneDraftsForDeletedDocuments() {
+    var survivingIDs = Set(store.activeDocuments.map(\.id))
+    survivingIDs.formUnion(store.trashedDocuments.map(\.id))
+    if let activeID = store.activeDocumentID {
+      survivingIDs.insert(activeID)
+    }
+    draftsByDocument = draftsByDocument.filter { survivingIDs.contains($0.key) }
   }
 
   private func show(_ next: Page) {
@@ -482,6 +589,10 @@ struct Workspace: View {
               conversationAtBottom = true
               proxy.scrollTo(Self.conversationBottomAnchor, anchor: .bottom)
             }
+          }
+          .onChange(of: store.documentSwitchGeneration) { _, _ in
+            conversationAtBottom = true
+            proxy.scrollTo(Self.conversationBottomAnchor, anchor: .bottom)
           }
           .onChange(of: assistantFocused) { _, focused in
             if focused {

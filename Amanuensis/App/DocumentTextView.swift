@@ -256,7 +256,9 @@ struct DocumentTextView: UIViewRepresentable {
 
       if externalRevisionChanged && !hasNewPendingCursor {
         let targetRevision = revision
+        let expectedCursorToken = pendingCursor?.token
         DispatchQueue.main.async {
+          guard self.controller.pendingCursor?.token == expectedCursorToken else { return }
           self.onSelectionChange(targetRevision, clamped)
         }
       }

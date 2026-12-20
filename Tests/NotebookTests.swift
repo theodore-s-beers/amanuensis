@@ -172,7 +172,7 @@ struct NotebookTests {
     #expect(sqlite3_open(tamperedURL.path, &rawDB) == SQLITE_OK)
     defer { if let rawDB { sqlite3_close(rawDB) } }
     #expect(
-      sqlite3_exec(rawDB, "UPDATE notebook_state SET text = 'Tampered' WHERE id = 1;", nil, nil, nil)
+      sqlite3_exec(rawDB, "UPDATE documents SET text = 'Tampered';", nil, nil, nil)
         == SQLITE_OK)
 
     #expect(throws: NotebookError.self) {
@@ -299,7 +299,7 @@ struct NotebookTests {
     #expect(sqlite3_open(dbURL.path, &rawDB) == SQLITE_OK)
     defer { if let rawDB { sqlite3_close(rawDB) } }
     #expect(
-      sqlite3_exec(rawDB, "UPDATE notebook_state SET text = 'Corrupted' WHERE id = 1;", nil, nil, nil)
+      sqlite3_exec(rawDB, "UPDATE documents SET text = 'Corrupted';", nil, nil, nil)
         == SQLITE_OK)
 
     #expect(throws: NotebookError.self) {
@@ -419,8 +419,9 @@ struct NotebookTests {
       #expect(sqlite3_open(leftoverURL.path, &rawDB) == SQLITE_OK)
       defer { if let rawDB { sqlite3_close(rawDB) } }
       #expect(
-        sqlite3_exec(rawDB, "DELETE FROM notebook_state; DELETE FROM revisions;", nil, nil, nil)
-          == SQLITE_OK)
+        sqlite3_exec(
+          rawDB, "DELETE FROM app_state; DELETE FROM documents; DELETE FROM revisions;",
+          nil, nil, nil) == SQLITE_OK)
     }
 
     #expect(throws: NotebookError.self) {
@@ -534,7 +535,7 @@ struct NotebookTests {
         rawDB,
         """
         CREATE TRIGGER abort_state_update
-        BEFORE UPDATE ON notebook_state
+        BEFORE UPDATE ON documents
         BEGIN
           SELECT RAISE(ABORT, 'simulated mid-transaction failure');
         END;
@@ -560,5 +561,346 @@ struct NotebookTests {
     let afterNext = try NotebookDatabase(url: dbURL).load()
     #expect(afterNext.text == "World")
     #expect(afterNext.revisions.count == 3)
+  }
+
+  @Test func testSQLiteMigratesSchemaV2ToV3PreservingBranchesProposalsAndNeedsPurge() throws {
+    let directory = makeTempDirectory()
+    defer { try? FileManager.default.removeItem(at: directory) }
+    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+    let dbURL = directory.appendingPathComponent("v2.sqlite")
+
+    let rootID = UUID()
+    let branchAID = UUID()
+    let branchBID = UUID()
+    let messageID = UUID()
+
+    do {
+      var rawDB: OpaquePointer?
+      #expect(sqlite3_open(dbURL.path, &rawDB) == SQLITE_OK)
+      defer { if let rawDB { sqlite3_close(rawDB) } }
+      let v2SQL = """
+        PRAGMA foreign_keys = ON;
+        CREATE TABLE revisions (
+          seq INTEGER PRIMARY KEY AUTOINCREMENT,
+          id TEXT NOT NULL UNIQUE,
+          parent_id TEXT REFERENCES revisions(id),
+          timestamp REAL NOT NULL,
+          origin TEXT NOT NULL CHECK (origin IN ('writer', 'assistant', 'restoration')),
+          edit_count INTEGER NOT NULL CHECK (edit_count >= 0)
+        );
+        CREATE INDEX idx_revisions_parent ON revisions(parent_id);
+        CREATE TABLE edits (
+          revision_id TEXT NOT NULL REFERENCES revisions(id) ON DELETE CASCADE,
+          position INTEGER NOT NULL,
+          utf8_offset INTEGER NOT NULL CHECK (utf8_offset >= 0),
+          removed TEXT NOT NULL,
+          inserted TEXT NOT NULL,
+          PRIMARY KEY (revision_id, position)
+        );
+        CREATE TABLE messages (
+          seq INTEGER PRIMARY KEY AUTOINCREMENT,
+          id TEXT NOT NULL UNIQUE,
+          from_writer INTEGER NOT NULL CHECK (from_writer IN (0, 1)),
+          text TEXT NOT NULL,
+          proposal_base_id TEXT REFERENCES revisions(id),
+          proposal_edit_count INTEGER
+        );
+        CREATE TABLE proposal_edits (
+          message_id TEXT NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+          position INTEGER NOT NULL,
+          utf8_offset INTEGER NOT NULL CHECK (utf8_offset >= 0),
+          removed TEXT NOT NULL,
+          inserted TEXT NOT NULL,
+          PRIMARY KEY (message_id, position)
+        );
+        CREATE TABLE notebook_state (
+          id INTEGER PRIMARY KEY CHECK (id = 1),
+          head_id TEXT NOT NULL REFERENCES revisions(id),
+          text TEXT NOT NULL,
+          needs_purge INTEGER NOT NULL DEFAULT 0 CHECK (needs_purge IN (0, 1))
+        );
+        INSERT INTO revisions (id, parent_id, timestamp, origin, edit_count)
+          VALUES ('\(rootID.uuidString)', NULL, 100.0, 'writer', 0);
+        INSERT INTO revisions (id, parent_id, timestamp, origin, edit_count)
+          VALUES ('\(branchAID.uuidString)', '\(rootID.uuidString)', 110.0, 'writer', 1);
+        INSERT INTO edits (revision_id, position, utf8_offset, removed, inserted)
+          VALUES ('\(branchAID.uuidString)', 0, 0, '', 'Branch A draft');
+        INSERT INTO revisions (id, parent_id, timestamp, origin, edit_count)
+          VALUES ('\(branchBID.uuidString)', '\(rootID.uuidString)', 120.0, 'writer', 1);
+        INSERT INTO edits (revision_id, position, utf8_offset, removed, inserted)
+          VALUES ('\(branchBID.uuidString)', 0, 0, '', 'Branch B draft');
+        INSERT INTO messages (id, from_writer, text, proposal_base_id, proposal_edit_count)
+          VALUES ('\(messageID.uuidString)', 0, 'Capitalize it', '\(branchBID.uuidString)', 2);
+        INSERT INTO proposal_edits (message_id, position, utf8_offset, removed, inserted)
+          VALUES ('\(messageID.uuidString)', 0, 0, 'B', 'b'),
+                 ('\(messageID.uuidString)', 1, 9, 'd', 'D');
+        INSERT INTO notebook_state (id, head_id, text, needs_purge)
+          VALUES (1, '\(branchBID.uuidString)', 'Branch B draft', 1);
+        PRAGMA user_version = 2;
+        """
+      #expect(sqlite3_exec(rawDB, v2SQL, nil, nil, nil) == SQLITE_OK)
+    }
+
+    // Verify migrateSchema preserves needs_purge before open() runs purgePendingDeletedData().
+    let db = try NotebookDatabase(url: dbURL)
+    let migrated = try db.load()
+    #expect(db.needsPurge == true)
+    #expect(migrated.head == branchBID)
+    #expect(migrated.text == "Branch B draft")
+    #expect(try migrated.content(at: branchAID) == "Branch A draft")
+    #expect(migrated.messages.count == 1)
+    #expect(migrated.messages[0].proposal?.base == branchBID)
+    #expect(migrated.messages[0].proposal?.edits.count == 2)
+
+    let docs = try db.listDocuments()
+    #expect(docs.count == 1)
+    #expect(docs[0].id == db.activeDocumentID)
+    #expect(docs[0].displayTitle == "Branch B draft")
+    #expect(docs[0].revisionCount == 3)
+    #expect(docs[0].messageCount == 1)
+    #expect(docs[0].createdAt == Date(timeIntervalSinceReferenceDate: 100.0))
+    #expect(docs[0].updatedAt == Date(timeIntervalSinceReferenceDate: 120.0))
+
+    // Opening normally clears pending purge and upgrades cleanly.
+    let (reopenedDB, reopenedBook) = try NotebookDatabase.open(url: dbURL)
+    #expect(reopenedDB.needsPurge == false)
+    #expect(reopenedBook.text == "Branch B draft")
+  }
+
+  @Test func testSQLiteMultiDocumentCRUDTitlesSearchAndIsolation() throws {
+    let directory = makeTempDirectory()
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let dbURL = directory.appendingPathComponent("library.sqlite")
+
+    let t0 = Date(timeIntervalSinceReferenceDate: 1_000)
+    var (db, doc1Book) = try NotebookDatabase.open(url: dbURL, now: t0)
+    let doc1ID = try #require(db.activeDocumentID)
+    let initialSummary = try db.documentSummary(for: doc1ID)
+    #expect(initialSummary.isPristineBlank)
+    #expect(initialSummary.displayTitle == "Untitled")
+    #expect(initialSummary.subtitlePreview.isEmpty)
+
+    let longFiller = String(repeating: "alpha ", count: 90)
+    let doc1Text = "  \n  First   Chapter  \nSecond line\n\(longFiller)deepneedle"
+    try db.commit(
+      [.between("", doc1Text)], base: doc1Book.head, origin: .writer, in: &doc1Book,
+      now: t0.addingTimeInterval(10))
+    try db.appendMessage(
+      Message(fromWriter: true, text: "Doc 1 question"), in: &doc1Book,
+      now: t0.addingTimeInterval(20))
+
+    let doc1Summary = try db.documentSummary(for: doc1ID)
+    #expect(!doc1Summary.isPristineBlank)
+    #expect(doc1Summary.displayTitle == "First Chapter")
+    #expect(doc1Summary.subtitlePreview.hasPrefix("Second line"))
+    #expect(doc1Summary.revisionCount == 2)
+    #expect(doc1Summary.messageCount == 1)
+
+    // Create and edit a second document.
+    var (doc2ID, doc2Book) = try db.createDocument(now: t0.addingTimeInterval(30))
+    #expect(db.activeDocumentID == doc2ID)
+    #expect(doc2Book.text.isEmpty)
+    #expect(doc2Book.messages.isEmpty)
+    try db.commit(
+      [.between("", "Café Notes\nÜber detailed body")], base: doc2Book.head, origin: .writer,
+      in: &doc2Book, now: t0.addingTimeInterval(40))
+
+    // Custom rename overrides display title and shows first line in subtitle preview.
+    try db.renameDocument(doc2ID, title: "  Summer   Journal ", now: t0.addingTimeInterval(50))
+    let renamedSummary = try db.documentSummary(for: doc2ID)
+    #expect(renamedSummary.customTitle == "Summer Journal")
+    #expect(renamedSummary.displayTitle == "Summer Journal")
+    #expect(renamedSummary.autoTitle == "Café Notes")
+    #expect(renamedSummary.subtitlePreview == "Café Notes Über detailed body")
+
+    // Search matches custom titles, auto titles, Unicode body text, and text beyond the 400-char preview.
+    #expect(try db.searchActiveDocumentIDs(query: "summer") == [doc2ID])
+    #expect(try db.searchActiveDocumentIDs(query: "café") == [doc2ID])
+    #expect(try db.searchActiveDocumentIDs(query: "DEEPNEEDLE") == [doc1ID])
+    #expect(try db.searchActiveDocumentIDs(query: "nonexistent").isEmpty)
+
+    // Leading whitespace exceeding 400 characters still agrees between list title and search.
+    var (doc3ID, doc3Book) = try db.createDocument(now: t0.addingTimeInterval(55))
+    let paddedText = String(repeating: " \n", count: 250) + "North Star\nFollowing line"
+    try db.commit(
+      [.between("", paddedText)], base: doc3Book.head, origin: .writer, in: &doc3Book,
+      now: t0.addingTimeInterval(56))
+    let doc3Summary = try db.documentSummary(for: doc3ID)
+    #expect(doc3Summary.displayTitle == "North Star")
+    #expect(doc3Summary.subtitlePreview == "Following line")
+    #expect(try db.listDocuments().first(where: { $0.id == doc3ID })?.displayTitle == "North Star")
+    #expect(try db.searchActiveDocumentIDs(query: "North Star") == [doc3ID])
+    #expect(!((try db.searchActiveDocumentIDs(query: "Untitled")).contains(doc3ID)))
+    try db.trashDocument(doc3ID, now: t0.addingTimeInterval(57))
+    try db.permanentlyDeleteTrashedDocument(doc3ID)
+
+    // An empty document explicitly renamed must match its custom title and NOT "Untitled".
+    let (doc4ID, _) = try db.createDocument(title: "Research notes", now: t0.addingTimeInterval(58))
+    #expect(try db.searchActiveDocumentIDs(query: "Research") == [doc4ID])
+    #expect(!((try db.searchActiveDocumentIDs(query: "Untitled")).contains(doc4ID)))
+    try db.trashDocument(doc4ID, now: t0.addingTimeInterval(59))
+    try db.permanentlyDeleteTrashedDocument(doc4ID)
+
+    // Clearing custom title reverts to auto-derived title.
+    try db.renameDocument(doc2ID, title: "   \n ", now: t0.addingTimeInterval(60))
+    let revertedSummary = try db.documentSummary(for: doc2ID)
+    #expect(revertedSummary.customTitle == nil)
+    #expect(revertedSummary.displayTitle == "Café Notes")
+    #expect(revertedSummary.subtitlePreview == "Über detailed body")
+
+    // Active list is sorted by most recently updated first.
+    let activeList = try db.listDocuments(trashed: false)
+    #expect(activeList.map(\.id) == [doc2ID, doc1ID])
+
+    // Switching back to doc 1 isolates revisions and messages cleanly.
+    let reloadedDoc1 = try db.openDocument(doc1ID)
+    #expect(reloadedDoc1.text == doc1Text)
+    #expect(reloadedDoc1.messages.map(\.text) == ["Doc 1 question"])
+
+    // Reopening from disk launches straight into the last active document (doc 1).
+    let (reopenedDB, reopenedBook) = try NotebookDatabase.open(url: dbURL, now: t0.addingTimeInterval(70))
+    #expect(reopenedDB.activeDocumentID == doc1ID)
+    #expect(reopenedBook.text == doc1Text)
+    #expect(reopenedBook.messages.count == 1)
+  }
+
+  @Test func testSQLiteTrashRestorePermanentDeleteAndAutoPurge() throws {
+    let directory = makeTempDirectory()
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let dbURL = directory.appendingPathComponent("trash.sqlite")
+
+    let day: TimeInterval = 86_400
+    let t0 = Date(timeIntervalSinceReferenceDate: 100_000)
+
+    let secretA = "SECRET-DOC-A-PURGE-CHECK-9182"
+    let secretB = "SECRET-DOC-B-EXPIRED-CHECK-7364"
+    let secretC = "SECRET-DOC-C-EMPTY-CHECK-5519"
+
+    var (db, bookA) = try NotebookDatabase.open(url: dbURL, now: t0)
+    let docA = try #require(db.activeDocumentID)
+    try db.commit([.between("", secretA)], base: bookA.head, origin: .writer, in: &bookA, now: t0)
+    try db.appendMessage(Message(fromWriter: true, text: "Msg \(secretA)"), in: &bookA, now: t0)
+
+    var (docB, bookB) = try db.createDocument(now: t0.addingTimeInterval(10))
+    try db.commit(
+      [.between("", secretB)], base: bookB.head, origin: .writer, in: &bookB,
+      now: t0.addingTimeInterval(20))
+
+    var (docC, bookC) = try db.createDocument(now: t0.addingTimeInterval(30))
+    try db.commit(
+      [.between("", secretC)], base: bookC.head, origin: .writer, in: &bookC,
+      now: t0.addingTimeInterval(40))
+
+    // Active is docC. Trashing inactive docA leaves docC active and hides docA from search.
+    let switchedInactive = try db.trashDocument(docA, now: t0.addingTimeInterval(50))
+    #expect(switchedInactive == nil)
+    #expect(db.activeDocumentID == docC)
+    #expect(try db.searchActiveDocumentIDs(query: secretA).isEmpty)
+    #expect(try db.listDocuments(trashed: true).map(\.id) == [docA])
+    #expect(
+      try db.documentSummary(for: docA).daysUntilPermanentDeletion(now: t0.addingTimeInterval(50))
+        == 30)
+
+    // Restoring docA brings it back intact with its conversation.
+    try db.restoreDocumentFromTrash(docA, now: t0.addingTimeInterval(60))
+    #expect(try db.listDocuments(trashed: true).isEmpty)
+    let restoredA = try db.openDocument(docA)
+    #expect(restoredA.text == secretA)
+    #expect(restoredA.messages.count == 1)
+
+    // Trashing the active document (docA) switches to most recently updated remaining doc (docC).
+    let switchedAfterActive = try #require(try db.trashDocument(docA, now: t0.addingTimeInterval(70)))
+    #expect(switchedAfterActive.activeID == docC)
+    #expect(switchedAfterActive.activeBook.text == secretC)
+    #expect(db.activeDocumentID == docC)
+
+    // Permanently deleting docA scrubs secretA from both DB and WAL while preserving docB and docC.
+    try db.permanentlyDeleteTrashedDocument(docA)
+    #expect(try db.listDocuments(trashed: true).isEmpty)
+    let dbBytesAfterA = try Data(contentsOf: dbURL)
+    #expect(dbBytesAfterA.range(of: Data(secretA.utf8)) == nil)
+    if let walBytes = try? Data(contentsOf: URL(fileURLWithPath: dbURL.path + "-wal")) {
+      #expect(walBytes.range(of: Data(secretA.utf8)) == nil)
+    }
+
+    // Trash docB at day 0 and docC at day 2; trashing last active docC creates a fresh blank doc.
+    try db.trashDocument(docB, now: t0.addingTimeInterval(100))
+    let freshAfterLast = try #require(
+      try db.trashDocument(docC, now: t0.addingTimeInterval(2 * day + 100)))
+    #expect(freshAfterLast.activeID != docB && freshAfterLast.activeID != docC)
+    #expect(freshAfterLast.activeBook.text.isEmpty)
+    #expect(try db.listDocuments(trashed: false).count == 1)
+    #expect(try db.listDocuments(trashed: true).count == 2)
+
+    // At day 31: docB (31 days in Trash) is auto-purged; docC (29 days in Trash) stays with 1 day left.
+    let day31 = t0.addingTimeInterval(31 * day + 100)
+    let purgedCount = try db.purgeExpiredTrash(now: day31)
+    #expect(purgedCount == 1)
+    let remainingTrash = try db.listDocuments(trashed: true)
+    #expect(remainingTrash.map(\.id) == [docC])
+    #expect(remainingTrash[0].daysUntilPermanentDeletion(now: day31) == 1)
+    let dbBytesAfterAutoPurge = try Data(contentsOf: dbURL)
+    #expect(dbBytesAfterAutoPurge.range(of: Data(secretB.utf8)) == nil)
+
+    // Empty Trash removes docC and scrubs secretC from disk.
+    let emptied = try db.emptyTrash()
+    #expect(emptied == 1)
+    #expect(try db.listDocuments(trashed: true).isEmpty)
+    let dbBytesAfterEmpty = try Data(contentsOf: dbURL)
+    #expect(dbBytesAfterEmpty.range(of: Data(secretC.utf8)) == nil)
+    if let walBytes = try? Data(contentsOf: URL(fileURLWithPath: dbURL.path + "-wal")) {
+      #expect(walBytes.range(of: Data(secretC.utf8)) == nil)
+    }
+  }
+
+  @Test func testSQLiteRejectsCrossDocumentBookMutationsAndScopedEmptyTrash() throws {
+    let directory = makeTempDirectory()
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let dbURL = directory.appendingPathComponent("isolation.sqlite")
+
+    var (db, doc1Book) = try NotebookDatabase.open(url: dbURL)
+    let doc1ID = try #require(db.activeDocumentID)
+    let doc1Root = doc1Book.head
+    try db.commit([.between("", "Alpha")], base: doc1Root, origin: .writer, in: &doc1Book)
+    try db.appendMessage(Message(fromWriter: true, text: "Alpha message"), in: &doc1Book)
+
+    var (doc2ID, doc2Book) = try db.createDocument()
+    try db.commit([.between("", "Beta")], base: doc2Book.head, origin: .writer, in: &doc2Book)
+    try db.appendMessage(Message(fromWriter: true, text: "Beta message"), in: &doc2Book)
+
+    // doc2 is active; mutating with doc1's stale Notebook must be rejected without touching doc2.
+    #expect(throws: NotebookError.self) {
+      try db.appendMessage(Message(fromWriter: true, text: "Leak"), in: &doc1Book)
+    }
+    #expect(throws: NotebookError.self) {
+      try db.clearMessages(in: &doc1Book)
+    }
+    #expect(throws: NotebookError.self) {
+      try db.commit([.between("Alpha", "Alpha2")], base: doc1Book.head, origin: .writer, in: &doc1Book)
+    }
+    #expect(throws: NotebookError.self) {
+      try db.checkout(doc1Root, in: &doc1Book)
+    }
+    #expect(throws: NotebookError.self) {
+      try db.restore(doc1Root, in: &doc1Book)
+    }
+
+    let reloadedDoc2 = try db.loadDocument(id: doc2ID)
+    #expect(reloadedDoc2.text == "Beta")
+    #expect(reloadedDoc2.messages.map(\.text) == ["Beta message"])
+
+    // Scoped emptyTrash deletes only the specified trashed document IDs and never deletes restored ones.
+    try db.trashDocument(doc1ID)
+    try db.trashDocument(doc2ID)
+    #expect(try db.listDocuments(trashed: true).count == 2)
+
+    let deletedOnlyDoc1 = try db.emptyTrash(documentIDs: [doc1ID])
+    #expect(deletedOnlyDoc1 == 1)
+    #expect(try db.listDocuments(trashed: true).map(\.id) == [doc2ID])
+
+    try db.restoreDocumentFromTrash(doc2ID)
+    let deletedRestored = try db.emptyTrash(documentIDs: [doc2ID])
+    #expect(deletedRestored == 0)
+    #expect(try db.listDocuments(trashed: false).contains(where: { $0.id == doc2ID }))
   }
 }
