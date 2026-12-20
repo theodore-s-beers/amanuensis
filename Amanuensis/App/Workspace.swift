@@ -6,6 +6,7 @@ struct Workspace: View {
   @StateObject private var editor: DocumentEditorController
   @AppStorage("provider") private var provider = Provider.openAI.rawValue
   @State private var page: Page = .split
+  @State private var dragOffsetX: CGFloat = 0
   @State private var documents = false
   @State private var settings = false
   @State private var history = false
@@ -81,6 +82,49 @@ struct Workspace: View {
           case .assistant: peekHeight
           }
         let assistantHeight = max(0, height - docHeight)
+        let baseProgress: CGFloat =
+          switch page {
+          case .document: 0
+          case .split: 1
+          case .assistant: 2
+          }
+        let safeWidth = max(width, 1)
+        let effectiveDragX = reduceMotion ? 0 : dragOffsetX
+        let rawDelta = max(-1, min(1, -effectiveDragX / safeWidth))
+        let unclampedProgress = baseProgress + rawDelta
+        let progress = max(0, min(2, unclampedProgress))
+        let edgeBounce: CGFloat =
+          if unclampedProgress < 0 {
+            -unclampedProgress * safeWidth * 0.18
+          } else if unclampedProgress > 2 {
+            -(unclampedProgress - 2) * safeWidth * 0.18
+          } else {
+            0
+          }
+        let docFraction = min(progress, 1)
+        let assistFraction = max(0, progress - 1)
+        let splitWeight = 1 - abs(progress - 1)
+        let docOuterHeight = height + (docHeight - height) * splitWeight
+        let convOuterHeight = height + (assistantHeight - height) * splitWeight
+        // Keep inner pane heights stable during a drag so UIKit never clamps scroll offsets,
+        // while preserving the existing peek heights so focusing/dismissing doesn't perturb scroll.
+        let settledDocHeight = page == .split ? (isDocumentPeek ? defaultSplit : docHeight) : height
+        let settledConvHeight =
+          page == .split
+          ? (isAssistantPeek ? max(height - defaultSplit, 160) : assistantHeight)
+          : height
+        let docReveal = max(0, 1 - docFraction)
+        let docContentOpacity: Double = isDocumentPeek ? min(1, docReveal * 2) : 1
+        let docPeekOpacity: Double = isDocumentPeek ? max(0, 1 - docReveal * 2.5) : 0
+        let convContentOpacity: Double = isAssistantPeek ? min(1, assistFraction * 2) : 1
+        let convPeekOpacity: Double = isAssistantPeek ? max(0, 1 - assistFraction * 2.5) : 0
+        // Keep 1pt of each offscreen pane inside the viewport so UIKit doesn't suspend rendering
+        // and return swipes from either side reveal live content immediately.
+        let docX = -assistFraction * max(0, width - 1) + edgeBounce
+        let docOpacity = 1 - 0.3 * assistFraction
+        let convX = (1 - docFraction) * max(0, width - 1) + edgeBounce
+        let convY = docHeight * splitWeight
+        let convOpacity = 0.7 + 0.3 * docFraction
 
         // Keep one instance of each input mounted across page and focus transitions.
         ZStack(alignment: .topLeading) {
@@ -91,64 +135,68 @@ struct Workspace: View {
             )
               .frame(
                 width: width,
-                height: page == .split ? (isDocumentPeek ? defaultSplit : docHeight) : height,
+                height: settledDocHeight,
                 alignment: .topLeading
               )
-              .opacity(isDocumentPeek ? 0 : 1)
+              .opacity(docContentOpacity)
               .allowsHitTesting(!isDocumentPeek)
               .accessibilityHidden(page == .assistant || isDocumentPeek)
 
             if isDocumentPeek {
               documentPeekStrip(height: peekHeight)
                 .frame(width: width, height: peekHeight, alignment: .leading)
+                .opacity(docPeekOpacity)
             }
           }
           .frame(
             width: width,
-            height: page == .split ? docHeight : height,
+            height: docOuterHeight,
             alignment: .topLeading
           )
           .clipped()
-          .offset(x: page == .assistant ? -width : 0)
-          .opacity(page == .assistant ? 0.7 : 1)
+          .offset(x: docX)
+          .opacity(docOpacity)
           .accessibilityHidden(page == .assistant)
           .allowsHitTesting(page != .assistant)
 
-          ZStack(alignment: .topLeading) {
+          ZStack(alignment: .bottomLeading) {
             conversationPane(
               isActive: focus == .assistant,
               isVisible: page != .document && !isAssistantPeek
             )
               .frame(
                 width: width,
-                height: page == .split
-                  ? (isAssistantPeek ? max(height - defaultSplit, 160) : assistantHeight)
-                  : height,
+                height: settledConvHeight,
                 alignment: .topLeading
               )
-              .opacity(isAssistantPeek ? 0 : 1)
+              .opacity(convContentOpacity)
               .allowsHitTesting(!isAssistantPeek)
               .accessibilityHidden(page == .document || isAssistantPeek)
-
-            if isAssistantPeek {
-              assistantPeekStrip(height: peekHeight)
-                .frame(width: width, height: peekHeight, alignment: .leading)
-            }
           }
           .frame(
             width: width,
-            height: page == .split ? assistantHeight : height,
-            alignment: .topLeading
+            height: convOuterHeight,
+            alignment: .bottomLeading
           )
+          .overlay(alignment: .topLeading) {
+            if isAssistantPeek {
+              assistantPeekStrip(height: peekHeight)
+                .frame(width: width, height: peekHeight, alignment: .leading)
+                .opacity(convPeekOpacity)
+            }
+          }
           .background(Theme.background)
           .overlay(alignment: .top) {
-            if page == .split && !isAssistantPeek && focus != .assistant {
-              Rectangle().fill(Theme.border).frame(height: 1)
+            if splitWeight > 0.01 && !isAssistantPeek && focus != .assistant {
+              Rectangle()
+                .fill(Theme.border)
+                .frame(height: 1)
+                .opacity(splitWeight)
             }
           }
           .clipped()
-          .offset(x: page == .document ? width : 0, y: page == .split ? docHeight : 0)
-          .opacity(page == .document ? 0.7 : 1)
+          .offset(x: convX, y: convY)
+          .opacity(convOpacity)
           .accessibilityHidden(page == .document)
           .allowsHitTesting(page != .document)
         }
@@ -158,14 +206,15 @@ struct Workspace: View {
         .clipped()
         .contentShape(Rectangle())
         .gesture(
-          PageSwipe(direction: .right) {
-            if page == .assistant { show(.split) } else if page == .split { show(.document) }
-          }
+          PagePan(
+            onChanged: { translationX in
+              dragOffsetX = translationX
+            },
+            onEnded: { translationX, velocityX in
+              finishPagePan(translationX: translationX, velocityX: velocityX, width: width)
+            }
+          )
         )
-        .gesture(
-          PageSwipe(direction: .left) {
-            if page == .document { show(.split) } else if page == .split { show(.assistant) }
-          })
         .sensoryFeedback(.selection, trigger: page)
       }
       .background(Theme.background.ignoresSafeArea())
@@ -235,6 +284,7 @@ struct Workspace: View {
       }
       .onChange(of: store.documentSwitchGeneration) { _, _ in
         page = .split
+        dragOffsetX = 0
         editor.resetCursor(for: store.book.head)
         editor.documentFocused = false
         assistantFocused = false
@@ -374,11 +424,44 @@ struct Workspace: View {
   }
 
   private func show(_ next: Page) {
-    guard next != page else { return }
-    guard editor.commitCompositionIfNeeded() else { return }
+    guard next != page else {
+      withAnimation(reduceMotion ? nil : .spring(duration: 0.3, bounce: 0.06)) {
+        dragOffsetX = 0
+      }
+      return
+    }
+    guard editor.commitCompositionIfNeeded() else {
+      withAnimation(reduceMotion ? nil : .spring(duration: 0.3, bounce: 0.06)) {
+        dragOffsetX = 0
+      }
+      return
+    }
     editor.documentFocused = false
     assistantFocused = false
-    withAnimation(reduceMotion ? nil : .spring(duration: 0.36, bounce: 0.06)) { page = next }
+    withAnimation(reduceMotion ? nil : .spring(duration: 0.36, bounce: 0.06)) {
+      page = next
+      dragOffsetX = 0
+    }
+  }
+
+  private func finishPagePan(translationX: CGFloat, velocityX: CGFloat, width: CGFloat) {
+    let threshold = max(width * 0.28, 60)
+    let projected = translationX + velocityX * 0.18
+    var target = page
+    if projected > threshold {
+      if page == .assistant {
+        target = .split
+      } else if page == .split {
+        target = .document
+      }
+    } else if projected < -threshold {
+      if page == .document {
+        target = .split
+      } else if page == .split {
+        target = .assistant
+      }
+    }
+    show(target)
   }
 
   @ViewBuilder
@@ -843,26 +926,51 @@ private struct CopyDocumentToolbarButton: View {
   }
 }
 
-// A directional recognizer lets vertical scrolling and ordinary taps stay native.
-private struct PageSwipe: UIGestureRecognizerRepresentable {
-  let direction: UISwipeGestureRecognizer.Direction
-  let action: () -> Void
+// A horizontal pan recognizer claims horizontal drags immediately (canceling UITextView taps)
+// while yielding to vertical scrolling, ordinary taps, long-press selection, and wide tables.
+private struct PagePan: UIGestureRecognizerRepresentable {
+  let onChanged: (CGFloat) -> Void
+  let onEnded: (CGFloat, CGFloat) -> Void
 
-  func makeUIGestureRecognizer(context: Context) -> UISwipeGestureRecognizer {
-    let swipe = UISwipeGestureRecognizer()
-    swipe.direction = direction
-    swipe.cancelsTouchesInView = false
-    swipe.delegate = context.coordinator
-    return swipe
+  func makeUIGestureRecognizer(context: Context) -> UIPanGestureRecognizer {
+    let pan = UIPanGestureRecognizer()
+    pan.maximumNumberOfTouches = 1
+    pan.cancelsTouchesInView = true
+    pan.delaysTouchesBegan = false
+    pan.delegate = context.coordinator
+    return pan
   }
 
-  func handleUIGestureRecognizerAction(_ recognizer: UISwipeGestureRecognizer, context: Context) {
-    if recognizer.state == .ended { action() }
+  func handleUIGestureRecognizerAction(_ recognizer: UIPanGestureRecognizer, context: Context) {
+    let translationX = recognizer.translation(in: recognizer.view).x
+    let now = CACurrentMediaTime()
+    switch recognizer.state {
+    case .began:
+      context.coordinator.lastMovementTime = now
+      context.coordinator.lastTranslationX = translationX
+      onChanged(translationX)
+    case .changed:
+      if abs(translationX - context.coordinator.lastTranslationX) > 0.5 {
+        context.coordinator.lastMovementTime = now
+        context.coordinator.lastTranslationX = translationX
+      }
+      onChanged(translationX)
+    case .ended:
+      let pauseDuration = now - context.coordinator.lastMovementTime
+      let velocityX = pauseDuration > 0.08 ? 0 : recognizer.velocity(in: recognizer.view).x
+      onEnded(translationX, velocityX)
+    case .cancelled, .failed:
+      onEnded(0, 0)
+    default:
+      break
+    }
   }
 
   func makeCoordinator(converter: CoordinateSpaceConverter) -> Coordinator { Coordinator() }
 
   final class Coordinator: NSObject, UIGestureRecognizerDelegate {
+    var lastMovementTime: TimeInterval = 0
+    var lastTranslationX: CGFloat = 0
     func gestureRecognizer(
       _ gestureRecognizer: UIGestureRecognizer,
       shouldReceive touch: UITouch
@@ -885,17 +993,48 @@ private struct PageSwipe: UIGestureRecognizerRepresentable {
       return true
     }
 
+    func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+      guard let pan = gestureRecognizer as? UIPanGestureRecognizer else { return false }
+      let translation = pan.translation(in: pan.view)
+      if abs(translation.x) > 0.5 || abs(translation.y) > 0.5 {
+        return abs(translation.x) > abs(translation.y) * 1.15
+      }
+      let velocity = pan.velocity(in: pan.view)
+      return abs(velocity.x) > 1 && abs(velocity.x) > abs(velocity.y) * 1.15
+    }
+
     func gestureRecognizer(
       _ gestureRecognizer: UIGestureRecognizer,
       shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer
     ) -> Bool {
+      false
+    }
+
+    func gestureRecognizer(
+      _ gestureRecognizer: UIGestureRecognizer,
+      shouldBeRequiredToFailBy otherGestureRecognizer: UIGestureRecognizer
+    ) -> Bool {
       if otherGestureRecognizer is UILongPressGestureRecognizer {
         return false
       }
-      if let textView = otherGestureRecognizer.view as? UITextView {
-        return otherGestureRecognizer === textView.panGestureRecognizer
+      if let scroll = otherGestureRecognizer.view as? UIScrollView,
+        otherGestureRecognizer === scroll.panGestureRecognizer
+      {
+        return scroll.contentSize.width <= scroll.bounds.width + 1
       }
-      return true
+      if let view = otherGestureRecognizer.view, Self.isInsideTextView(view) {
+        return true
+      }
+      return false
+    }
+
+    private static func isInsideTextView(_ view: UIView) -> Bool {
+      var current: UIView? = view
+      while let node = current {
+        if node is UITextView { return true }
+        current = node.superview
+      }
+      return false
     }
   }
 }
