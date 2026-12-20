@@ -99,11 +99,6 @@ struct ProposalCard: View {
           .buttonStyle(.borderedProminent)
           .controlSize(.small)
           .disabled(store.locked || !messageStillExists)
-        } else {
-          Button(inactiveButtonTitle) {}
-            .buttonStyle(.bordered)
-            .controlSize(.small)
-            .disabled(true)
         }
       }
     }
@@ -154,16 +149,6 @@ struct ProposalCard: View {
       }
       guard !Task.isCancelled else { return }
       loadedStatus = (key, status)
-    }
-  }
-
-  private var inactiveButtonTitle: String {
-    switch resolvedStatus {
-    case .applied: return "Applied"
-    case .appliedEarlier: return "Applied earlier"
-    case .outdated: return "Outdated"
-    case .ready: return proposal.edits.count == 1 ? "Apply edit" : "Apply edits"
-    case nil: return "Checking…"
     }
   }
 
@@ -281,7 +266,7 @@ struct ProposalPreviewSheet: View {
         }
       }
       .safeAreaInset(edge: .bottom) {
-        if content != nil {
+        if content != nil, statusMatchesCurrent, resolvedStatus == .ready {
           VStack(spacing: 0) {
             Divider().overlay(Theme.border)
             HStack {
@@ -294,16 +279,11 @@ struct ProposalPreviewSheet: View {
                   dismiss()
                 }
               } label: {
-                Text(actionButtonTitle(for: resolvedStatus))
+                Text(proposal.edits.count == 1 ? "Apply edit" : "Apply edits")
                   .frame(maxWidth: .infinity)
               }
               .buttonStyle(.borderedProminent)
-              .disabled(
-                !messageStillExists
-                  || !statusMatchesCurrent
-                  || resolvedStatus != .ready
-                  || store.locked
-              )
+              .disabled(!messageStillExists || store.locked)
             }
             .padding()
             .background(Theme.surface)
@@ -418,21 +398,6 @@ struct ProposalPreviewSheet: View {
         }
       }
       .padding(.top, 4)
-    }
-  }
-
-  private func actionButtonTitle(for status: ProposalPreview.Status?) -> String {
-    switch status {
-    case .ready:
-      return proposal.edits.count == 1 ? "Apply edit" : "Apply edits"
-    case .applied:
-      return "Already applied"
-    case .appliedEarlier:
-      return "Applied earlier"
-    case .outdated:
-      return "Document has changed"
-    case nil:
-      return "Checking…"
     }
   }
 }

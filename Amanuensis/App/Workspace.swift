@@ -166,11 +166,13 @@ struct Workspace: View {
               .accessibilityLabel("Assistant settings")
           }
         }
-        ToolbarItem(placement: .topBarTrailing) {
-          copyDocumentButton
-        }
-        if #available(iOS 26.0, *) {
-          ToolbarSpacer(.fixed, placement: .topBarTrailing)
+        if page != .assistant {
+          ToolbarItem(placement: .topBarTrailing) {
+            copyDocumentButton
+          }
+          if #available(iOS 26.0, *) {
+            ToolbarSpacer(.fixed, placement: .topBarTrailing)
+          }
         }
         ToolbarItem(placement: .topBarTrailing) {
           documentOptionsMenu
@@ -542,7 +544,9 @@ struct Workspace: View {
             }
             .frame(maxWidth: compactHorizontalComposer ? 160 : nil, alignment: .leading)
           }
-          HStack {
+          let composerActionIconSize: CGFloat = compactHorizontalComposer ? 30 : 34
+          let composerActionTargetSize: CGFloat = compactHorizontalComposer ? 36 : 40
+          HStack(alignment: .bottom, spacing: 8) {
             TextField("Message the assistant", text: $draft, axis: .vertical)
               .lineLimit(compactHorizontalComposer ? 1...2 : 1...3)
               .foregroundStyle(Theme.primaryText)
@@ -557,14 +561,27 @@ struct Workspace: View {
               )
               .focused($assistantFocused)
             if sending {
-              Button("Cancel", systemImage: "stop.circle.fill") { store.cancelAssistantRequest() }
-                .labelStyle(.iconOnly).font(.title2)
-                .tint(Theme.red)
-                .accessibilityLabel("Cancel assistant request")
+              Button {
+                store.cancelAssistantRequest()
+              } label: {
+                Image(systemName: "stop.circle.fill")
+                  .font(.system(size: composerActionIconSize))
+                  .frame(minWidth: composerActionTargetSize, minHeight: composerActionTargetSize)
+                  .contentShape(Rectangle())
+              }
+              .tint(Theme.red)
+              .accessibilityLabel("Cancel assistant request")
             } else {
-              Button("Send", systemImage: "arrow.up.circle.fill") { startSend() }
-                .labelStyle(.iconOnly).font(.title2)
-                .disabled(draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+              Button {
+                startSend()
+              } label: {
+                Image(systemName: "arrow.up.circle.fill")
+                  .font(.system(size: composerActionIconSize))
+                  .frame(minWidth: composerActionTargetSize, minHeight: composerActionTargetSize)
+                  .contentShape(Rectangle())
+              }
+              .disabled(draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+              .accessibilityLabel("Send")
             }
           }
         }
