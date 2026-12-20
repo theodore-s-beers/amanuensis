@@ -374,12 +374,9 @@ struct Workspace: View {
 
   private func show(_ next: Page) {
     guard next != page else { return }
-    if next == .document {
-      assistantFocused = false
-    } else if next == .assistant {
-      guard editor.commitCompositionIfNeeded() else { return }
-      editor.documentFocused = false
-    }
+    guard editor.commitCompositionIfNeeded() else { return }
+    editor.documentFocused = false
+    assistantFocused = false
     withAnimation(reduceMotion ? nil : .spring(duration: 0.36, bounce: 0.06)) { page = next }
   }
 
