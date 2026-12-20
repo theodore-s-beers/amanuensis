@@ -234,6 +234,7 @@ struct Workspace: View {
         }
       }
       .onChange(of: store.documentSwitchGeneration) { _, _ in
+        page = .split
         editor.resetCursor(for: store.book.head)
         editor.documentFocused = false
         assistantFocused = false
