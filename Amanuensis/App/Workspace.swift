@@ -189,7 +189,7 @@ struct Workspace: View {
             guard editor.commitCompositionIfNeeded() else { return }
             store.createNewDocument()
           } label: {
-            Image(systemName: "square.and.pencil")
+            Image(systemName: "plus")
               .accessibilityLabel("New document")
           }
           .disabled(store.isActiveDocumentPristineBlank && !editor.hasMarkedText)
@@ -263,13 +263,13 @@ struct Workspace: View {
         Text("Leave blank to derive the title from the document.")
       }
       .confirmationDialog(
-        "Clear the assistant conversation for “\(clearingConversationTarget?.title ?? "this document")”? Your document and revision history will not be affected.",
+        "Clear the assistant chat for “\(clearingConversationTarget?.title ?? "this document")”? Your document and revision history will not be affected.",
         isPresented: Binding(
           get: { clearingConversationTarget != nil },
           set: { if !$0 { clearingConversationTarget = nil } }),
         titleVisibility: .visible
       ) {
-        Button("Clear conversation", role: .destructive) {
+        Button("Clear chat", role: .destructive) {
           if let target = clearingConversationTarget {
             store.clearConversation(for: target.id)
           }
@@ -337,7 +337,7 @@ struct Workspace: View {
         guard editor.commitCompositionIfNeeded() else { return }
         history = true
       }
-      Button("Rename document", systemImage: "pencil") {
+      Button("Rename", systemImage: "pencil") {
         guard editor.commitCompositionIfNeeded(), let id = store.activeDocumentID else { return }
         renameText = store.activeDocumentCustomTitle ?? ""
         renamingTarget = DocumentActionTarget(id: id, title: store.activeDocumentAutoTitle)
@@ -349,7 +349,7 @@ struct Workspace: View {
         }
         .disabled(sending)
       }
-      Button("Clear conversation", systemImage: "eraser", role: .destructive) {
+      Button("Clear chat", systemImage: "eraser", role: .destructive) {
         guard let id = store.activeDocumentID else { return }
         clearingConversationTarget = DocumentActionTarget(
           id: id, title: store.activeDocumentDisplayTitle)
