@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <!-- Export from the project root with rsvg-convert Artwork/AppIcon.svg -o Amanuensis/Assets.xcassets/AppIcon.appiconset/AppIcon.png -->
+  <title>Amanuensis</title>
+  <desc>A Roman scribe looks down at a vermilion pen on a writing tablet.</desc>
+  <rect width="1024" height="1024" fill="#fdf6e3"/>
+  <path fill="#073642" fill-rule="evenodd" d="
+    M 0 0 H 611.53
+    L 495 405 L 416 382
+    Q 406 433 357 424 Q 380 455 337 464
+    Q 307 550 221 509 L 0 404 Z
+    M 259 194.8 L 455 251 Q 346 325 259 194.8 Z"/>
+  <g transform="translate(0 590) rotate(16)">
+    <path fill="#073642" d="M 299.16 460 L 550.96 -468 H 1120 V 460 Z"/>
+    <path fill="#df5a16" d="
+      M -36 -55 H 492 Q 530 -55 570 -128
+      Q 683 -36 793 0 Q 683 36 570 128
+      Q 530 55 492 55 H -36 Z"/>
+    <path fill="#fdf6e3" d="
+      M 793 0 L 641 20 A 40 40 0 1 1 641 -20 Z"/>
+  </g>
+</svg>
