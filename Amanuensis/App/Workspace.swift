@@ -92,6 +92,7 @@ struct Workspace: View {
           )
           .clipped()
           .offset(x: page == .assistant ? -width : 0)
+          .opacity(page == .assistant ? 0.7 : 1)
           .accessibilityHidden(page == .assistant)
           .allowsHitTesting(page != .assistant)
 
@@ -129,6 +130,7 @@ struct Workspace: View {
           }
           .clipped()
           .offset(x: page == .document ? width : 0, y: page == .split ? docHeight : 0)
+          .opacity(page == .document ? 0.7 : 1)
           .accessibilityHidden(page == .document)
           .allowsHitTesting(page != .document)
         }
@@ -146,6 +148,7 @@ struct Workspace: View {
           PageSwipe(direction: .left) {
             if page == .document { show(.split) } else if page == .split { show(.assistant) }
           })
+        .sensoryFeedback(.selection, trigger: page)
       }
       .background(Theme.background.ignoresSafeArea())
       .navigationBarTitleDisplayMode(.inline)
@@ -285,13 +288,14 @@ struct Workspace: View {
   }
 
   private func show(_ next: Page) {
+    guard next != page else { return }
     if next == .document {
       assistantFocused = false
     } else if next == .assistant {
       guard editor.commitCompositionIfNeeded() else { return }
       editor.documentFocused = false
     }
-    withAnimation(reduceMotion ? nil : .easeOut(duration: 0.22)) { page = next }
+    withAnimation(reduceMotion ? nil : .spring(duration: 0.36, bounce: 0.06)) { page = next }
   }
 
   @ViewBuilder
@@ -322,11 +326,14 @@ struct Workspace: View {
   private func documentPane(isActive: Bool, isVisible: Bool) -> some View {
     VStack(spacing: 0) {
       if page == .split {
-        if isActive && verticalSizeClass == .compact {
-          Rectangle().fill(Theme.accent).frame(height: 2)
-        } else {
-          paneHeader(title: "Document", isActive: isActive)
+        Group {
+          if isActive && verticalSizeClass == .compact {
+            Rectangle().fill(Theme.accent).frame(height: 2)
+          } else {
+            paneHeader(title: "Document", isActive: isActive)
+          }
         }
+        .transition(.opacity)
       }
       DocumentTextView(
         text: store.book.text,
@@ -362,63 +369,78 @@ struct Workspace: View {
   private func conversationPane(isActive: Bool, isVisible: Bool) -> some View {
     VStack(spacing: 0) {
       if page == .split {
-        if isActive && verticalSizeClass == .compact {
-          Rectangle().fill(Theme.accent).frame(height: 2)
-        } else {
-          paneHeader(title: "Assistant", isActive: isActive)
+        Group {
+          if isActive && verticalSizeClass == .compact {
+            Rectangle().fill(Theme.accent).frame(height: 2)
+          } else {
+            paneHeader(title: "Assistant", isActive: isActive)
+          }
         }
+        .transition(.opacity)
       }
       VStack(alignment: .leading, spacing: 8) {
         ScrollViewReader { proxy in
           ScrollView {
-            VStack(alignment: .leading, spacing: 12) {
+            VStack(alignment: .leading, spacing: 16) {
               if store.book.messages.isEmpty {
                 Text("Ask about your draft or recover an earlier passage.").foregroundStyle(
                   Theme.secondaryText)
               }
               ForEach(store.book.messages) { message in
-                VStack(alignment: .leading, spacing: 4) {
-                  HStack(alignment: .center, spacing: 6) {
-                    Text(message.fromWriter ? "You" : "Assistant")
-                      .font(.caption.bold())
-                      .foregroundStyle(Theme.secondaryText)
-                    Spacer()
-                    if !message.fromWriter && !message.text.isEmpty {
-                      CopyTextButton(
-                        text: message.text,
-                        accessibilityLabel: "Copy assistant message")
-                    }
-                  }
+                Group {
                   if message.fromWriter {
-                    Text(message.text)
-                      .foregroundStyle(Theme.primaryText)
-                      .textSelection(.enabled)
+                    HStack(spacing: 0) {
+                      Spacer(minLength: 44)
+                      Text(message.text)
+                        .foregroundStyle(Theme.primaryText)
+                        .textSelection(.enabled)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 8)
+                        .background(Theme.surface, in: RoundedRectangle(cornerRadius: 14))
+                        .overlay(
+                          RoundedRectangle(cornerRadius: 14)
+                            .strokeBorder(Theme.border, lineWidth: 1)
+                        )
+                    }
+                    .accessibilityElement(children: .contain)
+                    .accessibilityLabel("You")
                   } else {
-                    MarkdownMessageView(text: message.text).equatable()
+                    VStack(alignment: .leading, spacing: 6) {
+                      MarkdownMessageView(text: message.text).equatable()
+                      if let proposal = message.proposal {
+                        ProposalCard(
+                          store: store,
+                          messageID: message.id,
+                          proposal: proposal,
+                          isVisible: isVisible,
+                          onPreview: {
+                            guard store.book.messages.contains(where: { $0.id == message.id })
+                            else {
+                              return
+                            }
+                            guard editor.commitCompositionIfNeeded() else { return }
+                            guard store.book.messages.contains(where: { $0.id == message.id })
+                            else {
+                              return
+                            }
+                            previewedProposal = PreviewedProposal(
+                              id: message.id, proposal: proposal)
+                          },
+                          onApply: {
+                            editor.applyProposal(proposal, messageID: message.id, in: store)
+                          })
+                      }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .accessibilityElement(children: .contain)
+                    .accessibilityLabel("Assistant")
                   }
-                  if let proposal = message.proposal {
-                    ProposalCard(
-                      store: store,
-                      messageID: message.id,
-                      proposal: proposal,
-                      isVisible: isVisible,
-                      onPreview: {
-                        guard store.book.messages.contains(where: { $0.id == message.id }) else {
-                          return
-                        }
-                        guard editor.commitCompositionIfNeeded() else { return }
-                        guard store.book.messages.contains(where: { $0.id == message.id }) else {
-                          return
-                        }
-                        previewedProposal = PreviewedProposal(id: message.id, proposal: proposal)
-                      },
-                      onApply: {
-                        editor.applyProposal(proposal, messageID: message.id, in: store)
-                      })
-                  }
-                }.id(message.id)
+                }
+                .id(message.id)
               }
-            }.frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .padding(.vertical, 4)
+            .frame(maxWidth: .infinity, alignment: .leading)
           }
           .scrollDismissesKeyboard(.interactively)
           .defaultScrollAnchor(.bottom, for: .initialOffset)

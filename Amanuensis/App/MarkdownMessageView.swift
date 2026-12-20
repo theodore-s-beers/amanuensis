@@ -26,8 +26,8 @@ struct MarkdownMessageView: View, Equatable {
 }
 
 /// Compact one-tap copy button with brief checkmark confirmation.
-/// Kept as a standalone view so toggling its confirmation state never re-renders `Workspace`.
-struct CopyTextButton: View {
+/// Kept as a standalone view so toggling its confirmation state never re-renders parent views.
+private struct CopyTextButton: View {
   let text: String
   let accessibilityLabel: String
 

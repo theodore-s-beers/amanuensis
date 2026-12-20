@@ -40,8 +40,8 @@ enum Theme {
   static func configureAppearance() {
     let navAppearance = UINavigationBarAppearance()
     navAppearance.configureWithOpaqueBackground()
-    navAppearance.backgroundColor = uiBackground
-    navAppearance.shadowColor = uiBase1.withAlphaComponent(0.35)
+    navAppearance.backgroundColor = uiSurface
+    navAppearance.shadowColor = uiBase1.withAlphaComponent(0.45)
     navAppearance.titleTextAttributes = [.foregroundColor: uiPrimaryText]
     navAppearance.largeTitleTextAttributes = [.foregroundColor: uiPrimaryText]
 
@@ -64,8 +64,13 @@ enum Theme {
 extension View {
   func solarizedNavigationBar() -> some View {
     self
-      .toolbarBackground(Theme.background, for: .navigationBar)
+      .toolbarBackground(Theme.surface, for: .navigationBar)
       .toolbarBackgroundVisibility(.visible, for: .navigationBar)
+      .safeAreaInset(edge: .top, spacing: 0) {
+        Rectangle()
+          .fill(Theme.border)
+          .frame(height: 1)
+      }
   }
 
   func solarizedSheet() -> some View {
