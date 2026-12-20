@@ -903,4 +903,44 @@ struct NotebookTests {
     #expect(deletedRestored == 0)
     #expect(try db.listDocuments(trashed: false).contains(where: { $0.id == doc2ID }))
   }
+
+  @Test func testSQLiteAutoDiscardsOnlyPristineBlankDraftWhenSwitchingAway() throws {
+    let directory = makeTempDirectory()
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let dbURL = directory.appendingPathComponent("auto-discard.sqlite")
+
+    var (db, mainBook) = try NotebookDatabase.open(url: dbURL)
+    let mainID = try #require(db.activeDocumentID)
+    try db.commit([.between("", "Main draft")], base: mainBook.head, origin: .writer, in: &mainBook)
+
+    // 1) Untouched blank draft is silently discarded (not moved to Trash) when switching back.
+    let (blankID, _) = try db.createDocument()
+    #expect(try db.listDocuments(trashed: false).count == 2)
+    _ = try db.openDocument(mainID)
+    #expect(try db.listDocuments(trashed: false).map(\.id) == [mainID])
+    #expect(try db.listDocuments(trashed: true).isEmpty)
+    #expect(throws: NotebookError.self) {
+      _ = try db.documentSummary(for: blankID)
+    }
+
+    // 2) An empty document with revision history (typed then deleted) is preserved.
+    var (editedEmptyID, editedEmptyBook) = try db.createDocument()
+    try db.commit(
+      [.between("", "Temp")], base: editedEmptyBook.head, origin: .writer, in: &editedEmptyBook)
+    try db.commit(
+      [.between("Temp", "")], base: editedEmptyBook.head, origin: .writer, in: &editedEmptyBook)
+    _ = try db.openDocument(mainID)
+    #expect(try db.listDocuments(trashed: false).contains(where: { $0.id == editedEmptyID }))
+
+    // 3) An empty document with a custom title is preserved.
+    let (namedEmptyID, _) = try db.createDocument(title: "Outline")
+    _ = try db.openDocument(mainID)
+    #expect(try db.listDocuments(trashed: false).contains(where: { $0.id == namedEmptyID }))
+
+    // 4) An empty document with an assistant message is preserved.
+    var (messagedEmptyID, messagedEmptyBook) = try db.createDocument()
+    try db.appendMessage(Message(fromWriter: true, text: "Brainstorm ideas"), in: &messagedEmptyBook)
+    _ = try db.openDocument(mainID)
+    #expect(try db.listDocuments(trashed: false).contains(where: { $0.id == messagedEmptyID }))
+  }
 }

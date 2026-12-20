@@ -718,6 +718,37 @@ final class EditorIntegrationTests: XCTestCase {
     XCTAssertTrue(fixture.store.trashedDocuments.isEmpty)
     XCTAssertEqual(fixture.store.activeDocuments.map(\.id), [doc2ID])
   }
+
+  func testBlankDocumentWithUnsentAssistantDraftSurvivesSwitch() throws {
+    let store = fixture.store
+    fixture.commitText("Main document")
+    let mainID = try XCTUnwrap(store.activeDocumentID)
+    XCTAssertTrue(store.createNewDocument())
+    fixture.settle()
+    let blankID = try XCTUnwrap(store.activeDocumentID)
+
+    let prompt = "Outline my opening chapter"
+    let input = try XCTUnwrap(fixture.findAssistantInputView() as? (UIView & UITextInput))
+    XCTAssertTrue(input.becomeFirstResponder())
+    fixture.settle()
+    input.insertText(prompt)
+    fixture.settle()
+    XCTAssertTrue(store.book.text.isEmpty)
+    XCTAssertTrue(store.book.messages.isEmpty)
+
+    XCTAssertTrue(store.openDocument(mainID))
+    // Deliver a final edit before SwiftUI has refreshed the previous document's field.
+    input.insertText("!")
+    fixture.settle()
+    XCTAssertEqual(store.unsentAssistantDraft(for: mainID), "")
+    let saved = try XCTUnwrap(store.activeDocuments.first { $0.id == blankID })
+    XCTAssertTrue(store.openDocument(saved.id))
+    fixture.settle()
+    let reopened = try XCTUnwrap(fixture.findAssistantInputView() as? UITextInput)
+    let range = try XCTUnwrap(
+      reopened.textRange(from: reopened.beginningOfDocument, to: reopened.endOfDocument))
+    XCTAssertEqual(reopened.text(in: range), prompt + "!")
+  }
 }
 
 // MARK: - Reusable Test Fixture

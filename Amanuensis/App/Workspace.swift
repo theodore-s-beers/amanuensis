@@ -5,9 +5,6 @@ struct Workspace: View {
   @ObservedObject var store: EditorStore
   @StateObject private var editor: DocumentEditorController
   @AppStorage("provider") private var provider = Provider.openAI.rawValue
-  @State private var draft = ""
-  @State private var draftDocumentID: UUID?
-  @State private var draftsByDocument: [UUID: String] = [:]
   @State private var page: Page = .split
   @State private var documents = false
   @State private var settings = false
@@ -21,11 +18,18 @@ struct Workspace: View {
   @FocusState private var assistantFocused: Bool
 
   private var sending: Bool { store.isSendingAssistantRequest }
+  private var activeDraft: String { store.unsentAssistantDraft(for: store.activeDocumentID) }
+  private var draftBinding: Binding<String> {
+    let id = store.activeDocumentID
+    return Binding(
+      get: { store.unsentAssistantDraft(for: id) },
+      set: { store.setUnsentAssistantDraft($0, for: id) }
+    )
+  }
 
   init(store: EditorStore, editor: DocumentEditorController? = nil) {
     self.store = store
     _editor = StateObject(wrappedValue: editor ?? DocumentEditorController())
-    _draftDocumentID = State(initialValue: store.activeDocumentID)
   }
 
   private struct DocumentActionTarget: Identifiable, Equatable {
@@ -229,26 +233,7 @@ struct Workspace: View {
           previewedProposal = nil
         }
       }
-      .onChange(of: draft) { _, newValue in
-        guard let currentID = draftDocumentID ?? store.activeDocumentID else { return }
-        if newValue.isEmpty {
-          draftsByDocument.removeValue(forKey: currentID)
-        } else {
-          draftsByDocument[currentID] = newValue
-        }
-      }
       .onChange(of: store.documentSwitchGeneration) { _, _ in
-        if let previousID = draftDocumentID {
-          if !draft.isEmpty {
-            draftsByDocument[previousID] = draft
-          } else {
-            draftsByDocument.removeValue(forKey: previousID)
-          }
-        }
-        pruneDraftsForDeletedDocuments()
-        let nextID = store.activeDocumentID
-        draftDocumentID = nextID
-        draft = nextID.flatMap { draftsByDocument[$0] } ?? ""
         editor.resetCursor(for: store.book.head)
         editor.documentFocused = false
         assistantFocused = false
@@ -257,9 +242,6 @@ struct Workspace: View {
         clearingConversationTarget = nil
         trashingTarget = nil
         conversationAtBottom = true
-      }
-      .onChange(of: store.trashedDocuments.map(\.id)) { _, _ in
-        pruneDraftsForDeletedDocuments()
       }
       .alert(
         "Rename document",
@@ -388,15 +370,6 @@ struct Workspace: View {
       assistantFocused = false
     }
     .fontWeight(.semibold)
-  }
-
-  private func pruneDraftsForDeletedDocuments() {
-    var survivingIDs = Set(store.activeDocuments.map(\.id))
-    survivingIDs.formUnion(store.trashedDocuments.map(\.id))
-    if let activeID = store.activeDocumentID {
-      survivingIDs.insert(activeID)
-    }
-    draftsByDocument = draftsByDocument.filter { survivingIDs.contains($0.key) }
   }
 
   private func show(_ next: Page) {
@@ -658,7 +631,7 @@ struct Workspace: View {
           let composerActionIconSize: CGFloat = compactHorizontalComposer ? 30 : 34
           let composerActionTargetSize: CGFloat = compactHorizontalComposer ? 36 : 40
           HStack(alignment: .bottom, spacing: 8) {
-            TextField("Message the assistant", text: $draft, axis: .vertical)
+            TextField("Message the assistant", text: draftBinding, axis: .vertical)
               .lineLimit(compactHorizontalComposer ? 1...2 : 1...3)
               .foregroundStyle(Theme.primaryText)
               .padding(.horizontal, 10)
@@ -691,7 +664,7 @@ struct Workspace: View {
                   .frame(minWidth: composerActionTargetSize, minHeight: composerActionTargetSize)
                   .contentShape(Rectangle())
               }
-              .disabled(draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+              .disabled(activeDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
               .accessibilityLabel("Send")
             }
           }
@@ -825,12 +798,12 @@ struct Workspace: View {
         settings = true
         return
       }
-      let prompt = draft
+      let prompt = activeDraft
       let range = editor.assistantSelectionRange(in: store)
       if store.sendAssistantMessage(
         prompt: prompt, selection: range, provider: provider, model: model, key: key)
       {
-        draft = ""
+        store.setUnsentAssistantDraft("", for: store.activeDocumentID)
       }
     } catch { store.error = error.localizedDescription }
   }

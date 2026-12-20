@@ -35,6 +35,7 @@ final class EditorStore: ObservableObject {
   private var redoTrail: [UUID: UUID] = [:]
   private var preEditCursorUTF8: [UUID: Int] = [:]
   private var postEditCursorUTF8: [UUID: Int] = [:]
+  @Published private var unsentAssistantDrafts: [UUID: String] = [:]
   private var activeRequest: Task<Void, Never>?
   private var activeRequestID: UUID?
 
@@ -55,6 +56,34 @@ final class EditorStore: ObservableObject {
       && book.text.isEmpty
       && book.revisions.count <= 1
       && book.messages.isEmpty
+      && !(activeDocumentID.map(hasUnsentAssistantDraft(for:)) ?? false)
+  }
+
+  func unsentAssistantDraft(for documentID: UUID?) -> String {
+    guard let documentID else { return "" }
+    return unsentAssistantDrafts[documentID] ?? ""
+  }
+
+  func hasUnsentAssistantDraft(for documentID: UUID) -> Bool {
+    !(unsentAssistantDrafts[documentID]?.isEmpty ?? true)
+  }
+
+  func setUnsentAssistantDraft(_ text: String, for documentID: UUID?) {
+    guard let documentID else { return }
+    if text.isEmpty {
+      if unsentAssistantDrafts[documentID] != nil {
+        unsentAssistantDrafts.removeValue(forKey: documentID)
+      }
+    } else {
+      let exists =
+        documentID == activeDocumentID
+        || activeDocuments.contains(where: { $0.id == documentID })
+        || trashedDocuments.contains(where: { $0.id == documentID })
+      guard exists else { return }
+      if unsentAssistantDrafts[documentID] != text {
+        unsentAssistantDrafts[documentID] = text
+      }
+    }
   }
 
   init(directory: URL = URL.applicationSupportDirectory) {
@@ -92,8 +121,22 @@ final class EditorStore: ObservableObject {
         activeDocumentSummary = nil
       }
       needsDataPurge = database.needsPurge
+      pruneUnsentAssistantDrafts()
     } catch {
       self.error = error.localizedDescription
+    }
+  }
+
+  private func pruneUnsentAssistantDrafts() {
+    guard !unsentAssistantDrafts.isEmpty else { return }
+    var survivingIDs = Set(activeDocuments.map(\.id))
+    survivingIDs.formUnion(trashedDocuments.map(\.id))
+    if let activeDocumentID {
+      survivingIDs.insert(activeDocumentID)
+    }
+    let filtered = unsentAssistantDrafts.filter { survivingIDs.contains($0.key) }
+    if filtered.count != unsentAssistantDrafts.count {
+      unsentAssistantDrafts = filtered
     }
   }
 
@@ -164,8 +207,13 @@ final class EditorStore: ObservableObject {
       activeRequest != nil
       ? Message(fromWriter: false, text: AssistantClient.requestCanceledText)
       : nil
+    let discardPristinePrevious =
+      activeDocumentID.map { !hasUnsentAssistantDraft(for: $0) } ?? true
     do {
-      let loaded = try database.openDocument(id, cancellationMessage: cancellation)
+      let loaded = try database.openDocument(
+        id,
+        cancellationMessage: cancellation,
+        discardPristinePrevious: discardPristinePrevious)
       abortActiveAssistantRequest()
       book = loaded
       activeDocumentID = id

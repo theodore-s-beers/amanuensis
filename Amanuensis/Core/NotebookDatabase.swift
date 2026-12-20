@@ -574,7 +574,8 @@ final class NotebookDatabase {
 
   func openDocument(
     _ documentID: UUID,
-    cancellationMessage: Message? = nil
+    cancellationMessage: Message? = nil,
+    discardPristinePrevious: Bool = true
   ) throws -> Notebook {
     var loaded: Notebook?
     try transaction {
@@ -582,14 +583,22 @@ final class NotebookDatabase {
         throw NotebookError.invalidHistory
       }
       let book = try loadDocument(id: documentID)
-      if let cancellationMessage,
-        let previousID = try readAppState()?.activeDocumentID ?? activeDocumentID,
+      let previousID = try readAppState()?.activeDocumentID ?? activeDocumentID
+      try upsertAppState(activeDocumentID: documentID, needsPurge: needsPurge)
+      if let previousID,
         previousID != documentID,
         try isActiveDocument(previousID)
       {
-        try insertMessage(cancellationMessage, documentID: previousID)
+        if discardPristinePrevious,
+          cancellationMessage == nil,
+          previousID == activeDocumentID,
+          try documentSummary(for: previousID).isPristineBlank
+        {
+          try deleteDocumentRows(id: previousID)
+        } else if let cancellationMessage {
+          try insertMessage(cancellationMessage, documentID: previousID)
+        }
       }
-      try upsertAppState(activeDocumentID: documentID, needsPurge: needsPurge)
       loaded = book
     }
     activeDocumentID = documentID
