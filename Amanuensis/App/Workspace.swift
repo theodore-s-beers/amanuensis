@@ -34,9 +34,12 @@ struct Workspace: View {
     case assistant
   }
 
+  private static let conversationBottomAnchor = "conversation-bottom-anchor"
+
   private struct ConversationScrollState: Equatable {
-    let atBottom: Bool
+    let distanceFromBottom: CGFloat
     let visibleHeight: CGFloat
+    let contentHeight: CGFloat
   }
 
   private var splitFocus: SplitFocus {
@@ -381,99 +384,120 @@ struct Workspace: View {
       VStack(alignment: .leading, spacing: 8) {
         ScrollViewReader { proxy in
           ScrollView {
-            VStack(alignment: .leading, spacing: 16) {
-              if store.book.messages.isEmpty {
-                Text("Ask about your draft or recover an earlier passage.").foregroundStyle(
-                  Theme.secondaryText)
-              }
-              ForEach(store.book.messages) { message in
-                Group {
-                  if message.fromWriter {
-                    HStack(spacing: 0) {
-                      Spacer(minLength: 44)
-                      Text(message.text)
-                        .foregroundStyle(Theme.primaryText)
-                        .textSelection(.enabled)
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 8)
-                        .background(Theme.surface, in: RoundedRectangle(cornerRadius: 14))
-                        .overlay(
-                          RoundedRectangle(cornerRadius: 14)
-                            .strokeBorder(Theme.border, lineWidth: 1)
-                        )
-                    }
-                    .accessibilityElement(children: .contain)
-                    .accessibilityLabel("You")
-                  } else {
-                    VStack(alignment: .leading, spacing: 6) {
-                      MarkdownMessageView(text: message.text).equatable()
-                      if let proposal = message.proposal {
-                        ProposalCard(
-                          store: store,
-                          messageID: message.id,
-                          proposal: proposal,
-                          isVisible: isVisible,
-                          onPreview: {
-                            guard store.book.messages.contains(where: { $0.id == message.id })
-                            else {
-                              return
-                            }
-                            guard editor.commitCompositionIfNeeded() else { return }
-                            guard store.book.messages.contains(where: { $0.id == message.id })
-                            else {
-                              return
-                            }
-                            previewedProposal = PreviewedProposal(
-                              id: message.id, proposal: proposal)
-                          },
-                          onApply: {
-                            editor.applyProposal(proposal, messageID: message.id, in: store)
-                          })
-                      }
-                    }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .accessibilityElement(children: .contain)
-                    .accessibilityLabel("Assistant")
-                  }
+            VStack(alignment: .leading, spacing: 0) {
+              VStack(alignment: .leading, spacing: 16) {
+                if store.book.messages.isEmpty {
+                  Text("Ask about your draft or recover an earlier passage.").foregroundStyle(
+                    Theme.secondaryText)
                 }
-                .id(message.id)
+                ForEach(store.book.messages) { message in
+                  Group {
+                    if message.fromWriter {
+                      HStack(spacing: 0) {
+                        Spacer(minLength: 44)
+                        Text(message.text)
+                          .foregroundStyle(Theme.primaryText)
+                          .textSelection(.enabled)
+                          .padding(.horizontal, 12)
+                          .padding(.vertical, 8)
+                          .background(Theme.surface, in: RoundedRectangle(cornerRadius: 14))
+                          .overlay(
+                            RoundedRectangle(cornerRadius: 14)
+                              .strokeBorder(Theme.border, lineWidth: 1)
+                          )
+                      }
+                      .accessibilityElement(children: .contain)
+                      .accessibilityLabel("You")
+                    } else {
+                      VStack(alignment: .leading, spacing: 6) {
+                        MarkdownMessageView(text: message.text).equatable()
+                        if let proposal = message.proposal {
+                          ProposalCard(
+                            store: store,
+                            messageID: message.id,
+                            proposal: proposal,
+                            isVisible: isVisible,
+                            onPreview: {
+                              guard store.book.messages.contains(where: { $0.id == message.id })
+                              else {
+                                return
+                              }
+                              guard editor.commitCompositionIfNeeded() else { return }
+                              guard store.book.messages.contains(where: { $0.id == message.id })
+                              else {
+                                return
+                              }
+                              previewedProposal = PreviewedProposal(
+                                id: message.id, proposal: proposal)
+                            },
+                            onApply: {
+                              editor.applyProposal(proposal, messageID: message.id, in: store)
+                            })
+                        }
+                      }
+                      .frame(maxWidth: .infinity, alignment: .leading)
+                      .accessibilityElement(children: .contain)
+                      .accessibilityLabel("Assistant")
+                    }
+                  }
+                  .id(message.id)
+                }
               }
+              .padding(.vertical, 4)
+              .frame(maxWidth: .infinity, alignment: .leading)
+
+              Color.clear
+                .frame(height: 1)
+                .id(Self.conversationBottomAnchor)
             }
-            .padding(.vertical, 4)
-            .frame(maxWidth: .infinity, alignment: .leading)
           }
           .scrollDismissesKeyboard(.interactively)
           .defaultScrollAnchor(.bottom, for: .initialOffset)
           .defaultScrollAnchor(.bottom, for: .sizeChanges)
           .onScrollGeometryChange(for: ConversationScrollState.self) { geometry in
             let contentBottom = geometry.contentSize.height + geometry.contentInsets.bottom
-            let viewportBottom = geometry.contentOffset.y + geometry.visibleRect.height
-            let atBottom =
-              contentBottom <= geometry.visibleRect.height + 1
-              || viewportBottom >= contentBottom - 24
+            let distance = max(0, contentBottom - geometry.visibleRect.maxY).rounded()
             return ConversationScrollState(
-              atBottom: atBottom,
-              visibleHeight: geometry.visibleRect.height.rounded())
+              distanceFromBottom: distance,
+              visibleHeight: geometry.visibleRect.height.rounded(),
+              contentHeight: geometry.contentSize.height.rounded())
           } action: { oldValue, newValue in
-            if oldValue.atBottom && !newValue.atBottom
-              && newValue.visibleHeight < oldValue.visibleHeight,
-              let id = store.book.messages.last?.id
-            {
-              proxy.scrollTo(id, anchor: .bottom)
+            let viewportShrank = newValue.visibleHeight < oldValue.visibleHeight - 0.5
+            let contentGrew = newValue.contentHeight > oldValue.contentHeight + 0.5
+            if viewportShrank || contentGrew {
+              if conversationAtBottom && newValue.distanceFromBottom > 1 {
+                proxy.scrollTo(Self.conversationBottomAnchor, anchor: .bottom)
+              }
+            } else if newValue.distanceFromBottom <= 24 {
+              conversationAtBottom = true
+            } else if newValue.distanceFromBottom > oldValue.distanceFromBottom {
+              // Only unpin when the user actively scrolls upward away from the bottom.
+              conversationAtBottom = false
             }
-            conversationAtBottom = newValue.atBottom
           }
           .onChange(of: store.book.messages.last?.id) { _, id in
-            if let id { proxy.scrollTo(id, anchor: .bottom) }
+            if id != nil {
+              conversationAtBottom = true
+              proxy.scrollTo(Self.conversationBottomAnchor, anchor: .bottom)
+            }
           }
           .onChange(of: assistantFocused) { _, focused in
             if focused {
               editor.documentFocused = false
-              if let id = store.book.messages.last?.id {
-                proxy.scrollTo(id, anchor: .bottom)
-              }
-            } else if conversationAtBottom, let id = store.book.messages.last?.id {
-              proxy.scrollTo(id, anchor: .bottom)
+              conversationAtBottom = true
+              proxy.scrollTo(Self.conversationBottomAnchor, anchor: .bottom)
+            } else if conversationAtBottom {
+              proxy.scrollTo(Self.conversationBottomAnchor, anchor: .bottom)
+            }
+          }
+          .onChange(of: page) { _, _ in
+            if conversationAtBottom {
+              proxy.scrollTo(Self.conversationBottomAnchor, anchor: .bottom)
+            }
+          }
+          .onChange(of: isVisible) { _, visible in
+            if visible && conversationAtBottom {
+              proxy.scrollTo(Self.conversationBottomAnchor, anchor: .bottom)
             }
           }
         }

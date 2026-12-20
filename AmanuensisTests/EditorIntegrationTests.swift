@@ -391,41 +391,66 @@ final class EditorIntegrationTests: XCTestCase {
     fixture.settle(ticks: 15)
     XCTAssertEqual(fixture.textView.bounds.height, unfocusedFrame.height, accuracy: 2.0)
 
-    // Populating a multi-message conversation, focusing the assistant input, and dismissing it
-    // must keep the conversation anchored at the bottom so the latest reply stays visible.
-    for index in 1...12 {
+    // Populating a multi-message conversation ending with a ProposalCard, focusing/dismissing
+    // the assistant input, adding a selection-context bar, and switching to Document focus and back
+    // must keep the bottom of the proposal card completely visible (not partially clipped).
+    fixture.commitText("alpha beta gamma")
+    for index in 1...11 {
       XCTAssertTrue(
         fixture.store.appendMessage(
           Message(
             fromWriter: index.isMultiple(of: 2),
             text: "Message \(index): " + String(repeating: "context words ", count: 12))))
     }
-    fixture.settle(ticks: 15)
+    let cardProposal = Proposal(
+      base: fixture.store.book.head,
+      edits: [Edit(offset: 0, removed: "alpha", inserted: "Alpha")])
+    XCTAssertTrue(
+      fixture.store.appendMessage(
+        Message(
+          fromWriter: false,
+          text: "Here is a proposed revision for the opening word.",
+          proposal: cardProposal)))
+    fixture.settle(ticks: 20)
 
     let assistantInput = try XCTUnwrap(
       fixture.findAssistantInputView(), "Could not locate assistant input view")
     let chatScroll = try XCTUnwrap(
       fixture.findConversationScrollView(), "Could not locate conversation scroll view")
 
+    func chatDistanceFromBottom() -> CGFloat {
+      let maxOffsetY = max(
+        -chatScroll.adjustedContentInset.top,
+        chatScroll.contentSize.height + chatScroll.adjustedContentInset.bottom
+          - chatScroll.bounds.height)
+      return maxOffsetY - chatScroll.contentOffset.y
+    }
+
     assistantInput.becomeFirstResponder()
     fixture.settle(ticks: 15)
     assistantInput.resignFirstResponder()
     fixture.settle(ticks: 20)
-
-    let maxOffsetY = max(
-      -chatScroll.adjustedContentInset.top,
-      chatScroll.contentSize.height + chatScroll.adjustedContentInset.bottom
-        - chatScroll.bounds.height)
-    let distanceFromBottom = maxOffsetY - chatScroll.contentOffset.y
     XCTAssertLessThanOrEqual(
-      distanceFromBottom,
-      24.0,
-      "Expected conversation to remain anchored near bottom after dismissing assistant focus, gap=\(distanceFromBottom)pt")
+      chatDistanceFromBottom(),
+      4.0,
+      "Expected proposal card to remain fully visible after dismissing assistant focus, gap=\(chatDistanceFromBottom())pt")
+
+    // Selecting text adds the selection-context bar above the composer, shrinking the scroll view
+    // by ~22pt; the proposal card bottom must stay visible rather than being clipped by that bar.
+    fixture.focusEditor()
+    fixture.select(NSRange(location: 0, length: 5))
+    fixture.controller.documentFocused = false
+    fixture.settle(ticks: 20)
+    XCTAssertLessThanOrEqual(
+      chatDistanceFromBottom(),
+      4.0,
+      "Expected proposal card to remain fully visible after switching panes with selection context, gap=\(chatDistanceFromBottom())pt")
+    fixture.controller.selectedPassage = nil
+    fixture.settle(ticks: 10)
 
     // Applying a multi-edit assistant proposal creates a single transient highlight overlay
     // covering all visible changed ranges without mutating plain-text storage,
     // and manual typing clears it immediately.
-    fixture.commitText("alpha beta gamma")
     let proposal = Proposal(
       base: fixture.store.book.head,
       edits: [
