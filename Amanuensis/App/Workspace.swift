@@ -549,10 +549,6 @@ struct Workspace: View {
           ScrollView {
             VStack(alignment: .leading, spacing: 0) {
               VStack(alignment: .leading, spacing: 16) {
-                if store.book.messages.isEmpty {
-                  Text("Ask about your draft or recover an earlier passage.").foregroundStyle(
-                    Theme.secondaryText)
-                }
                 ForEach(store.book.messages) { message in
                   Group {
                     if message.fromWriter {
@@ -712,7 +708,8 @@ struct Workspace: View {
           let composerActionIconSize: CGFloat = compactHorizontalComposer ? 30 : 34
           let composerActionTargetSize: CGFloat = compactHorizontalComposer ? 36 : 40
           HStack(alignment: .bottom, spacing: 8) {
-            TextField("Message the assistant", text: draftBinding, axis: .vertical)
+            TextField("Ask…", text: draftBinding, axis: .vertical)
+              .accessibilityLabel("Message the assistant")
               .lineLimit(compactHorizontalComposer ? 1...2 : 1...3)
               .foregroundStyle(Theme.primaryText)
               .padding(.horizontal, 10)
@@ -768,10 +765,12 @@ struct Workspace: View {
         Text("Document")
           .font(.caption.weight(.semibold))
           .foregroundStyle(Theme.primaryText)
-        Text(Self.compactPreview(store.book.text, fallback: "Empty document"))
-          .font(.caption)
-          .foregroundStyle(Theme.secondaryText)
-          .lineLimit(1)
+        if let preview = Self.compactPreview(store.book.text) {
+          Text(preview)
+            .font(.caption)
+            .foregroundStyle(Theme.secondaryText)
+            .lineLimit(1)
+        }
         Spacer(minLength: 4)
         Image(systemName: "chevron.down")
           .font(.caption2.weight(.semibold))
@@ -779,7 +778,7 @@ struct Workspace: View {
       }
       .padding(.horizontal, 16)
       .frame(maxWidth: .infinity, minHeight: height, maxHeight: height, alignment: .leading)
-      .background(Theme.surface)
+      .background(Theme.surface, ignoresSafeAreaEdges: [])
       .overlay(alignment: .bottom) {
         Rectangle().fill(Theme.border).frame(height: 1)
       }
@@ -814,22 +813,19 @@ struct Workspace: View {
           if hasReadyProposal {
             HistoryBadge(title: "Proposal ready", color: Theme.accent)
           } else if let lastMessage {
-            let preview =
+            let preview: String? =
               lastMessage.fromWriter
-              ? Self.compactPreview(lastMessage.text, fallback: "Ask or recover…")
+              ? Self.compactPreview(lastMessage.text)
               : {
                 let plain = MarkdownBlocks.plainTextPreview(lastMessage.text, maxCharacters: 80)
-                return plain.isEmpty ? "Ask or recover…" : plain
+                return plain.isEmpty ? nil : plain
               }()
-            Text(preview)
-              .font(.caption)
-              .foregroundStyle(Theme.secondaryText)
-              .lineLimit(1)
-          } else {
-            Text("Ask or recover…")
-              .font(.caption)
-              .foregroundStyle(Theme.secondaryText)
-              .lineLimit(1)
+            if let preview {
+              Text(preview)
+                .font(.caption)
+                .foregroundStyle(Theme.secondaryText)
+                .lineLimit(1)
+            }
           }
         }
         Spacer(minLength: 4)
@@ -849,7 +845,7 @@ struct Workspace: View {
     .accessibilityHint("Focuses the assistant input")
   }
 
-  private static func compactPreview(_ text: String, fallback: String) -> String {
+  private static func compactPreview(_ text: String) -> String? {
     var result = ""
     result.reserveCapacity(80)
     var sawSpace = false
@@ -865,7 +861,7 @@ struct Workspace: View {
         if result.count >= 80 { break }
       }
     }
-    return result.isEmpty ? fallback : result
+    return result.isEmpty ? nil : result
   }
 
   @MainActor private func startSend() {
