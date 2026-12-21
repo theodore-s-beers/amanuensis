@@ -492,18 +492,23 @@ struct Workspace: View {
     }
   }
 
+  @ViewBuilder
+  private func paneHeaderSlot(title: String, isActive: Bool, isFocused: Bool) -> some View {
+    Group {
+      if isFocused && verticalSizeClass == .compact {
+        if isActive {
+          Rectangle().fill(Theme.accent).frame(height: 2)
+        }
+      } else {
+        paneHeader(title: title, isActive: isActive)
+      }
+    }
+    .transition(.opacity)
+  }
+
   private func documentPane(isActive: Bool, isVisible: Bool) -> some View {
     VStack(spacing: 0) {
-      if page == .split {
-        Group {
-          if isActive && verticalSizeClass == .compact {
-            Rectangle().fill(Theme.accent).frame(height: 2)
-          } else {
-            paneHeader(title: "Document", isActive: isActive)
-          }
-        }
-        .transition(.opacity)
-      }
+      paneHeaderSlot(title: "Document", isActive: isActive, isFocused: editor.documentFocused)
       DocumentTextView(
         text: store.book.text,
         revision: store.book.head,
@@ -537,16 +542,7 @@ struct Workspace: View {
 
   private func conversationPane(isActive: Bool, isVisible: Bool) -> some View {
     VStack(spacing: 0) {
-      if page == .split {
-        Group {
-          if isActive && verticalSizeClass == .compact {
-            Rectangle().fill(Theme.accent).frame(height: 2)
-          } else {
-            paneHeader(title: "Assistant", isActive: isActive)
-          }
-        }
-        .transition(.opacity)
-      }
+      paneHeaderSlot(title: "Assistant", isActive: isActive, isFocused: assistantFocused)
       VStack(alignment: .leading, spacing: 8) {
         ScrollViewReader { proxy in
           ScrollView {
