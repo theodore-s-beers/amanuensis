@@ -114,9 +114,7 @@ struct DocumentsView: View {
       .listStyle(.insetGrouped)
       .scrollContentBackground(.hidden)
       .background(Theme.background.ignoresSafeArea())
-      .navigationTitle("Documents")
-      .navigationBarTitleDisplayMode(.inline)
-      .solarizedNavigationBar()
+      .solarizedNavigationBar(title: "Documents")
       .searchable(
         text: $searchQuery,
         placement: .navigationBarDrawer(displayMode: .always),
@@ -130,9 +128,11 @@ struct DocumentsView: View {
             Image(systemName: "gearshape")
               .accessibilityLabel("Assistant settings")
           }
+          .tint(Theme.navBarTint)
         }
         ToolbarItem(placement: .topBarTrailing) {
           Button("Done") { dismiss() }
+            .tint(Theme.navBarTint)
         }
       }
       .sheet(isPresented: $showingSettings) {
@@ -325,16 +325,14 @@ struct TrashView: View {
     .listStyle(.insetGrouped)
     .scrollContentBackground(.hidden)
     .background(Theme.background.ignoresSafeArea())
-    .navigationTitle("Trash")
-    .navigationBarTitleDisplayMode(.inline)
-    .solarizedNavigationBar()
+    .solarizedNavigationBar(title: "Trash")
     .toolbar {
       if !store.trashedDocuments.isEmpty {
         ToolbarItem(placement: .topBarTrailing) {
           Button("Empty Trash", role: .destructive) {
             emptyTrashTargetIDs = store.trashedDocuments.map(\.id)
           }
-          .foregroundStyle(Theme.red)
+          .foregroundStyle(Theme.navBarTint)
         }
       }
     }

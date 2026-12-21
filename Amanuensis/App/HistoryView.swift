@@ -68,9 +68,7 @@ struct HistoryView: View {
         }
       }
       .background(Theme.background.ignoresSafeArea())
-      .navigationTitle("Revision history")
-      .navigationBarTitleDisplayMode(.inline)
-      .solarizedNavigationBar()
+      .solarizedNavigationBar(title: "Revision history")
       .searchable(
         text: $searchQuery,
         placement: .navigationBarDrawer(displayMode: .always),
@@ -99,10 +97,12 @@ struct HistoryView: View {
               .labelStyle(.titleAndIcon)
               .font(.subheadline)
             }
+            .tint(Theme.navBarTint)
           }
         }
         ToolbarItem(placement: .topBarTrailing) {
           Button("Done") { dismiss() }
+            .tint(Theme.navBarTint)
         }
       }
       .navigationDestination(item: $inspectedEntry) { entry in
@@ -513,9 +513,7 @@ private struct RevisionDetailView: View {
       }
     }
     .background(Theme.background.ignoresSafeArea())
-    .navigationTitle(entry.displayTitle)
-    .navigationBarTitleDisplayMode(.inline)
-    .solarizedNavigationBar()
+    .solarizedNavigationBar(title: entry.displayTitle)
     .safeAreaInset(edge: .bottom) {
       if let loaded {
         VStack(spacing: 0) {

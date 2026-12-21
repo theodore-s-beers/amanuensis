@@ -218,7 +218,6 @@ struct Workspace: View {
         .sensoryFeedback(.selection, trigger: page)
       }
       .background(Theme.background.ignoresSafeArea())
-      .navigationBarTitleDisplayMode(.inline)
       .solarizedNavigationBar()
       .toolbar {
         ToolbarItem(placement: .topBarLeading) {
@@ -229,6 +228,7 @@ struct Workspace: View {
             Image(systemName: "folder")
               .accessibilityLabel("Documents")
           }
+          .tint(Theme.navBarTint)
         }
         if #available(iOS 26.0, *) {
           ToolbarSpacer(.fixed, placement: .topBarLeading)
@@ -241,6 +241,7 @@ struct Workspace: View {
             Image(systemName: "plus")
               .accessibilityLabel("New document")
           }
+          .tint(Theme.navBarTint)
           .disabled(store.isActiveDocumentPristineBlank && !editor.hasMarkedText)
         }
         if page != .assistant {
@@ -253,6 +254,7 @@ struct Workspace: View {
         }
         ToolbarItem(placement: .topBarTrailing) {
           documentOptionsMenu
+            .tint(Theme.navBarTint)
         }
         if editor.documentFocused || assistantFocused {
           if #available(iOS 26.0, *) {
@@ -260,6 +262,7 @@ struct Workspace: View {
           }
           ToolbarItem(placement: .topBarTrailing) {
             doneKeyboardButton
+              .tint(Theme.navBarTint)
           }
         }
       }
@@ -908,7 +911,7 @@ private struct CopyDocumentToolbarButton: View {
       Image(systemName: copied ? "checkmark" : "doc.on.doc")
         .accessibilityLabel(copied ? "Copied document" : "Copy document")
     }
-    .tint(copied ? Theme.green : Theme.accent)
+    .tint(Theme.navBarTint)
     .disabled(isEmpty)
     .onChange(of: isEmpty) { _, empty in
       if empty {

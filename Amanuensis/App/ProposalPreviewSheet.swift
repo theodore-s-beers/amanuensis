@@ -257,12 +257,11 @@ struct ProposalPreviewSheet: View {
         }
       }
       .background(Theme.background.ignoresSafeArea())
-      .navigationTitle(proposal.edits.count == 1 ? "Proposed edit" : "Proposed edits")
-      .navigationBarTitleDisplayMode(.inline)
-      .solarizedNavigationBar()
+      .solarizedNavigationBar(title: proposal.edits.count == 1 ? "Proposed edit" : "Proposed edits")
       .toolbar {
         ToolbarItem(placement: .topBarTrailing) {
           Button("Done") { dismiss() }
+            .tint(Theme.navBarTint)
         }
       }
       .safeAreaInset(edge: .bottom) {

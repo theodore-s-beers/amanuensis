@@ -94,11 +94,12 @@ struct SettingsView: View {
       }
       .scrollContentBackground(.hidden)
       .background(Theme.background.ignoresSafeArea())
-      .navigationTitle("Assistant settings")
-      .navigationBarTitleDisplayMode(.inline)
-      .solarizedNavigationBar()
+      .solarizedNavigationBar(title: "Assistant settings")
       .toolbar {
-        ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
+        ToolbarItem(placement: .cancellationAction) {
+          Button("Cancel") { dismiss() }
+            .tint(Theme.navBarTint)
+        }
         ToolbarItem(placement: .confirmationAction) {
           Button("Save") {
             do {
@@ -112,6 +113,7 @@ struct SettingsView: View {
               dismiss()
             } catch { self.error = error.localizedDescription }
           }
+          .tint(Theme.navBarTint)
         }
       }
     }
@@ -237,9 +239,7 @@ private struct ModelPickerView: View {
       }
     }
     .background(Theme.background.ignoresSafeArea())
-    .navigationTitle("\(provider.rawValue) models")
-    .navigationBarTitleDisplayMode(.inline)
-    .solarizedNavigationBar()
+    .solarizedNavigationBar(title: "\(provider.rawValue) models")
     .searchable(
       text: $query,
       placement: .navigationBarDrawer(displayMode: .always),
@@ -251,12 +251,15 @@ private struct ModelPickerView: View {
           reloadToken = UUID()
         } label: {
           if loading {
-            ProgressView().controlSize(.small)
+            ProgressView()
+              .controlSize(.small)
+              .tint(Theme.navBarTint)
           } else {
             Image(systemName: "arrow.clockwise")
               .accessibilityLabel("Refresh models")
           }
         }
+        .tint(Theme.navBarTint)
         .disabled(loading || (provider.requiresKeyForModelList && apiKey.isEmpty))
       }
     }
