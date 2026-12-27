@@ -132,11 +132,17 @@ struct Proposal: Codable, Sendable {
   }
 }
 
+struct RenameProposal: Codable, Sendable, Equatable {
+  /// Explicit title to set, or `nil` to clear the custom title and revert to auto-derived.
+  let title: String?
+}
+
 struct Message: Identifiable, Codable, Sendable {
   var id = UUID()
   let fromWriter: Bool
   let text: String
   var proposal: Proposal?
+  var renameProposal: RenameProposal? = nil
 }
 
 struct Notebook: Codable, Sendable {
@@ -216,6 +222,14 @@ struct Notebook: Codable, Sendable {
       if let proposal = message.proposal {
         guard knownIDs.contains(proposal.base), !proposal.edits.isEmpty else {
           throw NotebookError.invalidHistory
+        }
+      }
+      if let renameProposal = message.renameProposal {
+        guard !message.fromWriter else { throw NotebookError.invalidHistory }
+        if let title = renameProposal.title {
+          guard DocumentSummary.normalizedTitle(title) == title else {
+            throw NotebookError.invalidHistory
+          }
         }
       }
     }

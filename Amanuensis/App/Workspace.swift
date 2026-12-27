@@ -592,6 +592,15 @@ struct Workspace: View {
                               editor.applyProposal(proposal, messageID: message.id, in: store)
                             })
                         }
+                        if let renameProposal = message.renameProposal {
+                          RenameProposalCard(
+                            store: store,
+                            messageID: message.id,
+                            renameProposal: renameProposal,
+                            onApply: {
+                              store.applyRenameProposal(renameProposal, messageID: message.id)
+                            })
+                        }
                       }
                       .frame(maxWidth: .infinity, alignment: .leading)
                       .accessibilityElement(children: .contain)
@@ -789,7 +798,16 @@ struct Workspace: View {
 
   private func assistantPeekStrip(height: CGFloat) -> some View {
     let lastMessage = store.book.messages.last
-    let hasReadyProposal = lastMessage?.proposal?.base == store.book.head
+    let hasReadyEditProposal = lastMessage?.proposal?.base == store.book.head
+    let hasReadyRenameProposal: Bool = {
+      guard let renameProposal = lastMessage?.renameProposal,
+        let summary = store.activeDocumentSummary,
+        summary.id == store.activeDocumentID
+      else { return false }
+      return DocumentSummary.normalizedTitle(summary.customTitle)
+        != DocumentSummary.normalizedTitle(renameProposal.title)
+    }()
+    let hasReadyProposal = hasReadyEditProposal || hasReadyRenameProposal
     return Button {
       guard editor.commitCompositionIfNeeded() else { return }
       editor.documentFocused = false

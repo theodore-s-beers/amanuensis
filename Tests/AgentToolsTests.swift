@@ -1580,4 +1580,182 @@ struct AgentToolsTests {
     #expect(recorder.bodyText.contains("Only spellcheck"))
     #expect(!recorder.bodyText.contains("Rewrite my whole article"))
   }
+
+  @Test func testDocumentTitleContextAndProposeRenameTool() throws {
+    var book = Notebook()
+    var emptyRunner = AgentToolRunner(book: book, selection: NSRange(location: 0, length: 0))
+    let emptyDoc = try decodeJSON(emptyRunner.execute(name: "get_document", argumentsJSON: "{}"))
+    #expect(emptyDoc["title"] == .string("Untitled"))
+    #expect(emptyDoc["custom_title"] == .null)
+    #expect(emptyDoc["has_custom_title"] == .bool(false))
+
+    try book.commit(
+      [.between("", "First Line Heading\nBody paragraph.")], base: book.head, origin: .writer)
+    var autoRunner = AgentToolRunner(book: book, selection: NSRange(location: 0, length: 0))
+    let autoDoc = try decodeJSON(autoRunner.execute(name: "get_document", argumentsJSON: "{}"))
+    #expect(autoDoc["title"] == .string("First Line Heading"))
+    #expect(autoDoc["custom_title"] == .null)
+    #expect(autoDoc["has_custom_title"] == .bool(false))
+
+    // Clearing when already auto-derived is rejected as a no-op.
+    let clearNoOp = try decodeJSON(
+      autoRunner.execute(name: "propose_rename", argumentsJSON: #"{"title": ""}"#))
+    if case .string(let message) = clearNoOp["error"] {
+      #expect(message.contains("auto-derived"))
+    } else {
+      Issue.record("Expected error for no-op clear rename")
+    }
+    #expect(autoRunner.stagedRenameProposal == nil)
+
+    // Overlong title is rejected.
+    let tooLong = String(repeating: "a", count: AgentToolRunner.maxProposedTitleCharacters + 1)
+    let tooLongResult = try decodeJSON(
+      autoRunner.execute(
+        name: "propose_rename", argumentsJSON: #"{"title": "\#(tooLong)"}"#))
+    if case .string(let message) = tooLongResult["error"] {
+      #expect(message.contains("too long"))
+    } else {
+      Issue.record("Expected error for overlong title")
+    }
+    #expect(autoRunner.stagedRenameProposal == nil)
+
+    // Pinning an auto-derived title as an explicit custom title is allowed.
+    let pinResult = try decodeJSON(
+      autoRunner.execute(
+        name: "propose_rename", argumentsJSON: #"{"title": "  First   Line\nHeading  "}"#))
+    #expect(pinResult["status"] == .string("staged"))
+    #expect(pinResult["proposed_title"] == .string("First Line Heading"))
+    #expect(pinResult["resulting_display_title"] == .string("First Line Heading"))
+    #expect(pinResult["clears_custom_title"] == .bool(false))
+    #expect(autoRunner.stagedRenameProposal == RenameProposal(title: "First Line Heading"))
+
+    // Second propose_rename requires replace_existing: true.
+    let duplicateResult = try decodeJSON(
+      autoRunner.execute(name: "propose_rename", argumentsJSON: #"{"title": "Another Title"}"#))
+    if case .string(let message) = duplicateResult["error"] {
+      #expect(message.contains("replace_existing"))
+    } else {
+      Issue.record("Expected error for duplicate propose_rename without replace_existing")
+    }
+    #expect(autoRunner.stagedRenameProposal == RenameProposal(title: "First Line Heading"))
+
+    let replaceResult = try decodeJSON(
+      autoRunner.execute(
+        name: "propose_rename",
+        argumentsJSON: #"{"title": "The Scribe's Paradox", "replace_existing": true}"#))
+    #expect(replaceResult["status"] == .string("staged"))
+    #expect(replaceResult["replaced_previous_proposal"] == .bool(true))
+    #expect(autoRunner.stagedRenameProposal == RenameProposal(title: "The Scribe's Paradox"))
+
+    // propose_edits and propose_rename can be staged together without colliding.
+    let editResult = try decodeJSON(
+      autoRunner.execute(
+        name: "propose_edits",
+        argumentsJSON: #"{"edits": [{"old_text": "Body paragraph.", "new_text": "Revised body."}]}"#
+      ))
+    #expect(editResult["status"] == .string("staged"))
+    #expect(autoRunner.stagedProposal != nil)
+    #expect(autoRunner.stagedRenameProposal == RenameProposal(title: "The Scribe's Paradox"))
+
+    // Custom title awareness & clearing back to auto-derived.
+    var customRunner = AgentToolRunner(
+      book: book, selection: NSRange(location: 0, length: 0), customTitle: "  Custom   Draft  ")
+    let customDoc = try decodeJSON(customRunner.execute(name: "get_document", argumentsJSON: "{}"))
+    #expect(customDoc["title"] == .string("Custom Draft"))
+    #expect(customDoc["custom_title"] == .string("Custom Draft"))
+    #expect(customDoc["has_custom_title"] == .bool(true))
+
+    let sameTitleNoOp = try decodeJSON(
+      customRunner.execute(name: "propose_rename", argumentsJSON: #"{"title": "Custom Draft"}"#))
+    if case .string(let message) = sameTitleNoOp["error"] {
+      #expect(message.contains("already titled"))
+    } else {
+      Issue.record("Expected error for no-op rename to same custom title")
+    }
+
+    // Malformed payloads (missing title, null title, wrong key) must fail instead of clearing.
+    for invalidJSON in ["{}", #"{"title": null}"#, #"{"new_title": "Revised title"}"#] {
+      let invalidResult = try decodeJSON(
+        customRunner.execute(name: "propose_rename", argumentsJSON: invalidJSON))
+      if case .string(let message) = invalidResult["error"] {
+        #expect(message.contains("Invalid tool arguments"))
+      } else {
+        Issue.record("Expected argument error for payload: \(invalidJSON)")
+      }
+      #expect(customRunner.stagedRenameProposal == nil)
+    }
+
+    let clearResult = try decodeJSON(
+      customRunner.execute(name: "propose_rename", argumentsJSON: #"{"title": "   "}"#))
+    #expect(clearResult["status"] == .string("staged"))
+    #expect(clearResult["proposed_title"] == .null)
+    #expect(clearResult["resulting_display_title"] == .string("First Line Heading"))
+    #expect(clearResult["clears_custom_title"] == .bool(true))
+    #expect(customRunner.stagedRenameProposal == RenameProposal(title: nil))
+  }
+
+  @Test func testAssistantClientTitleContextAndProposeRenameFlow() async throws {
+    var book = Notebook()
+    try book.commit(
+      [.between("", "Roman scribes copied manuscripts by hand.")],
+      base: book.head, origin: .writer)
+    book.messages.append(Message(fromWriter: true, text: "Suggest a title and stage it."))
+    book.messages.append(
+      Message(
+        fromWriter: false,
+        text: "How about this?",
+        proposal: nil,
+        renameProposal: RenameProposal(title: "Earlier Title")))
+    book.messages.append(Message(fromWriter: true, text: "Try something shorter."))
+
+    final class Recorder: @unchecked Sendable {
+      var requests: [String] = []
+      var round = 0
+      var progress: [AssistantClient.Progress] = []
+    }
+    let recorder = Recorder()
+
+    let client = AssistantClient(
+      provider: .openAI,
+      model: "gpt-4o",
+      key: "sk-test",
+      transport: { request in
+        let body = String(decoding: request.httpBody ?? Data(), as: UTF8.self)
+        recorder.requests.append(body)
+        recorder.round += 1
+        let http = HTTPURLResponse(
+          url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+        if recorder.round == 1 {
+          let payload = """
+            {"choices":[{"message":{"role":"assistant","content":null,"tool_calls":[
+              {"id":"call_rename","type":"function","function":{"name":"propose_rename","arguments":"{\\"title\\":\\"Roman Scribes\\"}"}}
+            ]}}]}
+            """
+          return (Data(payload.utf8), http)
+        }
+        // Empty content with staged rename should fall back cleanly.
+        let payload = #"{"choices":[{"message":{"role":"assistant","content":"   "}}]}"#
+        return (Data(payload.utf8), http)
+      })
+
+    let reply = try await client.reply(
+      in: book,
+      selection: NSRange(location: 0, length: 0),
+      customTitle: "Working Notes",
+      onProgress: { recorder.progress.append($0) })
+
+    #expect(reply.renameProposal == RenameProposal(title: "Roman Scribes"))
+    #expect(reply.proposal == nil)
+    #expect(reply.text == "Prepared a proposed rename for your review.")
+    #expect(recorder.progress.contains(.runningTool(name: "propose_rename", detail: nil)))
+    #expect(
+      AssistantClient.Progress.runningTool(name: "propose_rename", detail: nil).displayText
+        == "Preparing rename proposal…")
+
+    let firstBody = try #require(recorder.requests.first)
+    #expect(firstBody.contains("Document title (custom): Working Notes"))
+    #expect(firstBody.contains("[Staged rename proposal: \\\"Earlier Title\\\"]"))
+    let secondBody = try #require(recorder.requests.last)
+    #expect(secondBody.contains("Roman Scribes"))
+  }
 }

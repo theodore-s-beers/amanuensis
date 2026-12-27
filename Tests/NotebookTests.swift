@@ -943,4 +943,146 @@ struct NotebookTests {
     _ = try db.openDocument(mainID)
     #expect(try db.listDocuments(trashed: false).contains(where: { $0.id == messagedEmptyID }))
   }
+
+  @Test func testSQLitePersistsRenameProposalsAndMigratesV3ToV4() throws {
+    let directory = makeTempDirectory()
+    defer { try? FileManager.default.removeItem(at: directory) }
+    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+    let dbURL = directory.appendingPathComponent("v3-to-v4.sqlite")
+
+    let docID = UUID()
+    let rootID = UUID()
+    let revID = UUID()
+    let existingMsgID = UUID()
+
+    // Create a schema v3 database directly, then open via NotebookDatabase to test v3 -> v4 migration.
+    do {
+      var rawDB: OpaquePointer?
+      #expect(sqlite3_open(dbURL.path, &rawDB) == SQLITE_OK)
+      defer { sqlite3_close(rawDB) }
+      let v3SQL = """
+        PRAGMA foreign_keys = ON;
+        CREATE TABLE documents (
+          id TEXT PRIMARY KEY,
+          title TEXT,
+          head_id TEXT,
+          text TEXT NOT NULL,
+          created_at REAL NOT NULL,
+          updated_at REAL NOT NULL,
+          deleted_at REAL,
+          FOREIGN KEY (id, head_id) REFERENCES revisions(document_id, id)
+        );
+        CREATE TABLE revisions (
+          seq INTEGER PRIMARY KEY AUTOINCREMENT,
+          id TEXT NOT NULL UNIQUE,
+          document_id TEXT NOT NULL REFERENCES documents(id) ON DELETE CASCADE,
+          parent_id TEXT,
+          timestamp REAL NOT NULL,
+          origin TEXT NOT NULL CHECK (origin IN ('writer', 'assistant', 'restoration')),
+          edit_count INTEGER NOT NULL CHECK (edit_count >= 0),
+          UNIQUE (document_id, id),
+          FOREIGN KEY (document_id, parent_id) REFERENCES revisions(document_id, id)
+        );
+        CREATE TABLE edits (
+          revision_id TEXT NOT NULL REFERENCES revisions(id) ON DELETE CASCADE,
+          position INTEGER NOT NULL,
+          utf8_offset INTEGER NOT NULL CHECK (utf8_offset >= 0),
+          removed TEXT NOT NULL,
+          inserted TEXT NOT NULL,
+          PRIMARY KEY (revision_id, position)
+        );
+        CREATE TABLE messages (
+          seq INTEGER PRIMARY KEY AUTOINCREMENT,
+          id TEXT NOT NULL UNIQUE,
+          document_id TEXT NOT NULL REFERENCES documents(id) ON DELETE CASCADE,
+          from_writer INTEGER NOT NULL CHECK (from_writer IN (0, 1)),
+          text TEXT NOT NULL,
+          proposal_base_id TEXT,
+          proposal_edit_count INTEGER,
+          CHECK (
+            (proposal_base_id IS NULL AND proposal_edit_count IS NULL)
+            OR
+            (proposal_base_id IS NOT NULL AND proposal_edit_count > 0)
+          ),
+          FOREIGN KEY (document_id, proposal_base_id) REFERENCES revisions(document_id, id)
+        );
+        CREATE TABLE proposal_edits (
+          message_id TEXT NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+          position INTEGER NOT NULL,
+          utf8_offset INTEGER NOT NULL CHECK (utf8_offset >= 0),
+          removed TEXT NOT NULL,
+          inserted TEXT NOT NULL,
+          PRIMARY KEY (message_id, position)
+        );
+        CREATE TABLE app_state (
+          id INTEGER PRIMARY KEY CHECK (id = 1),
+          active_document_id TEXT REFERENCES documents(id) ON DELETE SET NULL,
+          needs_purge INTEGER NOT NULL DEFAULT 0 CHECK (needs_purge IN (0, 1))
+        );
+        INSERT INTO documents (id, title, head_id, text, created_at, updated_at, deleted_at)
+          VALUES ('\(docID.uuidString)', 'Old Title', NULL, 'Draft body', 100.0, 110.0, NULL);
+        INSERT INTO revisions (id, document_id, parent_id, timestamp, origin, edit_count)
+          VALUES ('\(rootID.uuidString)', '\(docID.uuidString)', NULL, 100.0, 'writer', 0);
+        INSERT INTO revisions (id, document_id, parent_id, timestamp, origin, edit_count)
+          VALUES ('\(revID.uuidString)', '\(docID.uuidString)', '\(rootID.uuidString)', 110.0, 'writer', 1);
+        INSERT INTO edits (revision_id, position, utf8_offset, removed, inserted)
+          VALUES ('\(revID.uuidString)', 0, 0, '', 'Draft body');
+        UPDATE documents SET head_id = '\(revID.uuidString)' WHERE id = '\(docID.uuidString)';
+        INSERT INTO messages (id, document_id, from_writer, text, proposal_base_id, proposal_edit_count)
+          VALUES ('\(existingMsgID.uuidString)', '\(docID.uuidString)', 0, 'Existing reply', NULL, NULL);
+        INSERT INTO app_state (id, active_document_id, needs_purge)
+          VALUES (1, '\(docID.uuidString)', 0);
+        PRAGMA user_version = 3;
+        """
+      #expect(sqlite3_exec(rawDB, v3SQL, nil, nil, nil) == SQLITE_OK)
+    }
+
+    var (db, book) = try NotebookDatabase.open(url: dbURL)
+    #expect(db.activeDocumentID == docID)
+    #expect(book.messages.count == 1)
+    #expect(book.messages[0].renameProposal == nil)
+
+    // Append custom rename proposal, clear-title proposal, and combined edit + rename proposal.
+    let editProposal = Proposal(base: book.head, edit: .between(book.text, "Polished body"))
+    try db.appendMessage(
+      Message(
+        fromWriter: false,
+        text: "Rename and polish",
+        proposal: editProposal,
+        renameProposal: RenameProposal(title: "Polished Essay")),
+      in: &book)
+    try db.appendMessage(
+      Message(
+        fromWriter: false,
+        text: "Revert to auto title",
+        proposal: nil,
+        renameProposal: RenameProposal(title: nil)),
+      in: &book)
+
+    // Invalid rename proposals (writer message or unnormalized whitespace) are rejected.
+    #expect(throws: NotebookError.self) {
+      try db.appendMessage(
+        Message(
+          fromWriter: true,
+          text: "Writer rename",
+          renameProposal: RenameProposal(title: "Nope")),
+        in: &book)
+    }
+    #expect(throws: NotebookError.self) {
+      try db.appendMessage(
+        Message(
+          fromWriter: false,
+          text: "Unnormalized",
+          renameProposal: RenameProposal(title: "  Bad  Spacing ")),
+        in: &book)
+    }
+
+    let (_, reloaded) = try NotebookDatabase.open(url: dbURL)
+    #expect(reloaded.messages.count == 3)
+    #expect(reloaded.messages[0].renameProposal == nil)
+    #expect(reloaded.messages[1].proposal?.edits == editProposal.edits)
+    #expect(reloaded.messages[1].renameProposal == RenameProposal(title: "Polished Essay"))
+    #expect(reloaded.messages[2].proposal == nil)
+    #expect(reloaded.messages[2].renameProposal == RenameProposal(title: nil))
+  }
 }

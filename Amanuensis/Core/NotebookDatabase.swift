@@ -203,7 +203,7 @@ struct DocumentSummary: Identifiable, Equatable, Sendable {
 }
 
 final class NotebookDatabase {
-  private static let schemaVersion: Int32 = 3
+  private static let schemaVersion: Int32 = 4
   static let trashRetentionDays = 30
 
   let url: URL
@@ -414,7 +414,7 @@ final class NotebookDatabase {
     var messages: [Message] = []
     try queryEach(
       """
-      SELECT id, from_writer, text, proposal_base_id, proposal_edit_count
+      SELECT id, from_writer, text, proposal_base_id, proposal_edit_count, rename_proposal_title
       FROM messages
       WHERE document_id = ?
       ORDER BY seq ASC;
@@ -448,7 +448,26 @@ final class NotebookDatabase {
         }
         proposal = nil
       }
-      messages.append(Message(id: id, fromWriter: fromWriter, text: text, proposal: proposal))
+
+      let renameProposal: RenameProposal?
+      if let rawRename = columnOptionalText(stmt, 5) {
+        guard !fromWriter else { throw NotebookError.invalidHistory }
+        if rawRename.isEmpty {
+          renameProposal = RenameProposal(title: nil)
+        } else {
+          guard DocumentSummary.normalizedTitle(rawRename) == rawRename else {
+            throw NotebookError.invalidHistory
+          }
+          renameProposal = RenameProposal(title: rawRename)
+        }
+      } else {
+        renameProposal = nil
+      }
+
+      messages.append(
+        Message(
+          id: id, fromWriter: fromWriter, text: text,
+          proposal: proposal, renameProposal: renameProposal))
     }
     guard proposalEditsByMessage.isEmpty else { throw NotebookError.invalidHistory }
 
@@ -926,6 +945,7 @@ final class NotebookDatabase {
     if version == 0 {
       try transaction {
         try createV3Schema()
+        try addV4RenameProposalColumn()
         try execute("PRAGMA user_version = \(Self.schemaVersion);")
       }
       return
@@ -945,7 +965,12 @@ final class NotebookDatabase {
 
     if version == 2 {
       try migrateV2ToV3()
-      version = Self.schemaVersion
+      version = 3
+    }
+
+    if version == 3 {
+      try migrateV3ToV4()
+      version = 4
     }
 
     guard version == Self.schemaVersion else {
@@ -1145,11 +1170,30 @@ final class NotebookDatabase {
         DROP TABLE _v2_notebook_state;
         DROP TABLE _v2_edits;
         DROP TABLE _v2_revisions;
-        PRAGMA user_version = \(Self.schemaVersion);
+        PRAGMA user_version = 3;
         """)
 
       let fkViolation = try querySingle("PRAGMA foreign_key_check;") { _ in true } ?? false
       guard !fkViolation else { throw NotebookError.invalidHistory }
+    }
+  }
+
+  private func addV4RenameProposalColumn() throws {
+    try execute(
+      """
+      ALTER TABLE messages
+        ADD COLUMN rename_proposal_title TEXT
+        CHECK (
+          rename_proposal_title IS NULL
+          OR (from_writer = 0 AND (rename_proposal_title = '' OR trim(rename_proposal_title) != ''))
+        );
+      """)
+  }
+
+  private func migrateV3ToV4() throws {
+    try transaction {
+      try addV4RenameProposalColumn()
+      try execute("PRAGMA user_version = 4;")
     }
   }
 
@@ -1462,11 +1506,20 @@ final class NotebookDatabase {
     if let proposal = message.proposal, proposal.edits.isEmpty {
       throw NotebookError.invalidHistory
     }
+    if let renameProposal = message.renameProposal {
+      guard !message.fromWriter else { throw NotebookError.invalidHistory }
+      if let title = renameProposal.title {
+        guard DocumentSummary.normalizedTitle(title) == title else {
+          throw NotebookError.invalidHistory
+        }
+      }
+    }
     try withStatement(
       """
       INSERT INTO messages (
-        id, document_id, from_writer, text, proposal_base_id, proposal_edit_count
-      ) VALUES (?, ?, ?, ?, ?, ?);
+        id, document_id, from_writer, text, proposal_base_id, proposal_edit_count,
+        rename_proposal_title
+      ) VALUES (?, ?, ?, ?, ?, ?, ?);
       """
     ) { stmt in
       try bindText(stmt, 1, message.id.uuidString)
@@ -1479,6 +1532,11 @@ final class NotebookDatabase {
       } else {
         try bindNull(stmt, 5)
         try bindNull(stmt, 6)
+      }
+      if let renameProposal = message.renameProposal {
+        try bindText(stmt, 7, renameProposal.title ?? "")
+      } else {
+        try bindNull(stmt, 7)
       }
       try stepDone(stmt)
     }

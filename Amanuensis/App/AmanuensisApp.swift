@@ -43,16 +43,19 @@ final class EditorStore: ObservableObject {
   var canRedo: Bool { !book.children.isEmpty }
   var isSendingAssistantRequest: Bool { assistantStatus != nil }
 
-  var activeDocumentCustomTitle: String? { activeDocumentSummary?.customTitle }
+  var activeDocumentCustomTitle: String? {
+    guard let summary = activeDocumentSummary, summary.id == activeDocumentID else { return nil }
+    return summary.customTitle
+  }
   var activeDocumentAutoTitle: String {
     DocumentSummary.derivedTitle(from: book.text) ?? "Untitled"
   }
   var activeDocumentDisplayTitle: String {
-    DocumentSummary.normalizedTitle(activeDocumentSummary?.customTitle)
+    DocumentSummary.normalizedTitle(activeDocumentCustomTitle)
       ?? activeDocumentAutoTitle
   }
   var isActiveDocumentPristineBlank: Bool {
-    DocumentSummary.normalizedTitle(activeDocumentSummary?.customTitle) == nil
+    DocumentSummary.normalizedTitle(activeDocumentCustomTitle) == nil
       && book.text.isEmpty
       && book.revisions.count <= 1
       && book.messages.isEmpty
@@ -123,6 +126,9 @@ final class EditorStore: ObservableObject {
       needsDataPurge = database.needsPurge
       pruneUnsentAssistantDrafts()
     } catch {
+      activeDocumentSummary = activeDocumentID.flatMap {
+        try? database.documentSummary(for: $0)
+      }
       self.error = error.localizedDescription
     }
   }
@@ -237,6 +243,16 @@ final class EditorStore: ObservableObject {
       self.error = error.localizedDescription
       return false
     }
+  }
+
+  @discardableResult
+  func applyRenameProposal(_ proposal: RenameProposal, messageID: UUID) -> Bool {
+    guard !locked, let activeDocumentID else { return false }
+    guard book.messages.contains(where: { $0.id == messageID && $0.renameProposal == proposal })
+    else {
+      return false
+    }
+    return renameDocument(activeDocumentID, title: proposal.title)
   }
 
   @discardableResult
@@ -410,6 +426,7 @@ final class EditorStore: ObservableObject {
     guard !isSendingAssistantRequest else { return false }
     guard appendMessage(Message(fromWriter: true, text: prompt)) else { return false }
     let requestBook = book
+    let requestCustomTitle = activeDocumentCustomTitle
     let targetDocumentID = activeDocumentID
     let generation = conversationGeneration
     let requestID = UUID()
@@ -429,6 +446,7 @@ final class EditorStore: ObservableObject {
         ).reply(
           in: requestBook,
           selection: selection,
+          customTitle: requestCustomTitle,
           onProgress: { [weak self] progress in
             Task { @MainActor in
               if let self, self.activeRequestID == requestID {

@@ -60,17 +60,36 @@ struct ToolDefinition: Encodable, Sendable {
   }
 }
 
+struct DocumentTitleContext: Sendable, Equatable {
+  let customTitle: String?
+  let displayTitle: String
+
+  init(customTitle: String?, documentText: String) {
+    let normalized = DocumentSummary.normalizedTitle(customTitle)
+    self.customTitle = normalized
+    self.displayTitle =
+      normalized ?? DocumentSummary.derivedTitle(from: documentText) ?? "Untitled"
+  }
+
+  var isCustom: Bool { customTitle != nil }
+}
+
 struct AgentToolRunner: Sendable {
+  static let maxProposedTitleCharacters = 200
+
   let book: Notebook
   let selection: NSRange
+  let titleContext: DocumentTitleContext
   private(set) var stagedProposal: Proposal?
+  private(set) var stagedRenameProposal: RenameProposal?
 
   private let branchIDs: Set<UUID>
   private let childCounts: [UUID: Int]
 
-  init(book: Notebook, selection: NSRange) {
+  init(book: Notebook, selection: NSRange, customTitle: String? = nil) {
     self.book = book
     self.selection = selection
+    self.titleContext = DocumentTitleContext(customTitle: customTitle, documentText: book.text)
     self.branchIDs = HistorySearch.currentBranchIDs(in: book)
     self.childCounts = HistorySearch.childCounts(in: book)
   }
@@ -306,6 +325,28 @@ struct AgentToolRunner: Sendable {
         ]),
         "required": .array([.string("revision_id")]),
       ])),
+    ToolDefinition(
+      name: "propose_rename",
+      description:
+        "Stage a proposed title change for the current document so the user can apply it with one tap. Pass a concise title to set a custom title, or an empty string to clear the custom title and derive it from the document text.",
+      parameters: .object([
+        "type": .string("object"),
+        "properties": .object([
+          "title": .object([
+            "type": .string("string"),
+            "description": .string(
+              "Proposed document title, or an empty string to clear the custom title and revert to the auto-derived title."
+            ),
+          ]),
+          "replace_existing": .object([
+            "type": .string("boolean"),
+            "description": .string(
+              "Set true to intentionally replace a rename proposal already staged earlier in this response (default false)."
+            ),
+          ]),
+        ]),
+        "required": .array([.string("title")]),
+      ])),
   ]
 
   mutating func execute(name: String, argumentsJSON: String) -> String {
@@ -331,6 +372,8 @@ struct AgentToolRunner: Sendable {
         payload = try handleProposeEdits(data)
       case "propose_restore_revision":
         payload = try handleProposeRestoreRevision(data)
+      case "propose_rename":
+        payload = try handleProposeRename(data)
       default:
         payload = .object(["error": .string("Unknown tool '\(name)'.")])
       }
@@ -353,6 +396,9 @@ struct AgentToolRunner: Sendable {
     let args = try decodeArgs(LineSliceArgs.self, from: data)
     let sliced = try sliceText(book.text, startLine: args.start_line, endLine: args.end_line)
     return .object([
+      "title": .string(titleContext.displayTitle),
+      "custom_title": titleContext.customTitle.map(JSONValue.string) ?? .null,
+      "has_custom_title": .bool(titleContext.isCustom),
       "revision_id": .string(book.head.uuidString),
       "text": .string(sliced.text),
       "utf8_bytes": .int(book.text.utf8.count),
@@ -714,6 +760,46 @@ struct AgentToolRunner: Sendable {
       "lines_added": .int(diff.linesAdded),
       "lines_removed": .int(diff.linesRemoved),
       "unified_diff": .string(diff.unified),
+    ])
+  }
+
+  private struct ProposeRenameArgs: Decodable {
+    let title: String
+    let replace_existing: Bool?
+  }
+
+  private mutating func handleProposeRename(_ data: Data) throws -> JSONValue {
+    let args = try decodeArgs(ProposeRenameArgs.self, from: data)
+    if stagedRenameProposal != nil && !(args.replace_existing ?? false) {
+      throw ToolArgumentError(
+        "A rename proposal is already staged for this response. Pass replace_existing: true to intentionally replace it."
+      )
+    }
+    let normalized = DocumentSummary.normalizedTitle(args.title)
+    if let normalized, normalized.count > Self.maxProposedTitleCharacters {
+      throw ToolArgumentError(
+        "Proposed title is too long (\(normalized.count) characters; maximum is \(Self.maxProposedTitleCharacters))."
+      )
+    }
+    if normalized == titleContext.customTitle {
+      if let normalized {
+        throw ToolArgumentError("The document is already titled '\(normalized)'.")
+      }
+      throw ToolArgumentError(
+        "The document already uses an auto-derived title (\(titleContext.displayTitle)).")
+    }
+
+    let replaced = stagedRenameProposal != nil
+    stagedRenameProposal = RenameProposal(title: normalized)
+    let resultingDisplayTitle =
+      normalized ?? DocumentSummary.derivedTitle(from: book.text) ?? "Untitled"
+    return .object([
+      "status": .string("staged"),
+      "replaced_previous_proposal": .bool(replaced),
+      "previous_title": .string(titleContext.displayTitle),
+      "proposed_title": normalized.map(JSONValue.string) ?? .null,
+      "resulting_display_title": .string(resultingDisplayTitle),
+      "clears_custom_title": .bool(normalized == nil),
     ])
   }
 

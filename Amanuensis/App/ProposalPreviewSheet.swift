@@ -167,6 +167,72 @@ struct ProposalCard: View {
   }
 }
 
+struct RenameProposalCard: View {
+  @ObservedObject var store: EditorStore
+  let messageID: UUID
+  let renameProposal: RenameProposal
+  let onApply: () -> Void
+
+  private var messageStillExists: Bool {
+    store.book.messages.contains {
+      $0.id == messageID && $0.renameProposal == renameProposal
+    }
+  }
+
+  private var isApplied: Bool {
+    guard let summary = store.activeDocumentSummary, summary.id == store.activeDocumentID else {
+      return false
+    }
+    return DocumentSummary.normalizedTitle(summary.customTitle)
+      == DocumentSummary.normalizedTitle(renameProposal.title)
+  }
+
+  var body: some View {
+    VStack(alignment: .leading, spacing: 8) {
+      HStack(spacing: 6) {
+        Text(renameProposal.title == nil ? "Clear custom title" : "Proposed rename")
+          .font(.caption.weight(.semibold))
+          .foregroundStyle(Theme.primaryText)
+
+        Spacer(minLength: 4)
+
+        if isApplied {
+          HistoryBadge(title: "Applied", color: Theme.green)
+        }
+      }
+
+      if let title = renameProposal.title {
+        Text(title)
+          .font(.subheadline.weight(.medium))
+          .foregroundStyle(Theme.primaryText)
+      } else {
+        Text("Use auto-derived title (\(store.activeDocumentAutoTitle))")
+          .font(.subheadline)
+          .foregroundStyle(Theme.secondaryText)
+      }
+
+      if !isApplied {
+        Button {
+          guard messageStillExists else { return }
+          onApply()
+        } label: {
+          Text(renameProposal.title == nil ? "Clear title" : "Apply rename")
+        }
+        .buttonStyle(.borderedProminent)
+        .controlSize(.small)
+        .disabled(store.locked || !messageStillExists)
+      }
+    }
+    .padding(10)
+    .frame(maxWidth: .infinity, alignment: .leading)
+    .background(Theme.surface, in: RoundedRectangle(cornerRadius: 10))
+    .overlay(
+      RoundedRectangle(cornerRadius: 10)
+        .strokeBorder(Theme.border, lineWidth: 1)
+    )
+  }
+}
+
 struct ProposalPreviewSheet: View {
   enum PreviewMode: String, CaseIterable {
     case diff = "Diff"

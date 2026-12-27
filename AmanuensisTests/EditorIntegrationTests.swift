@@ -749,6 +749,106 @@ final class EditorIntegrationTests: XCTestCase {
       reopened.textRange(from: reopened.beginningOfDocument, to: reopened.endOfDocument))
     XCTAssertEqual(reopened.text(in: range), prompt + "!")
   }
+
+  func testRenameProposalFlowAppliesAndRejectsCrossDocumentApply() async throws {
+    let store = fixture.store
+    let doc1ID = try XCTUnwrap(store.activeDocumentID)
+    XCTAssertTrue(
+      store.commit(
+        [.between("", "First line heading\nSome body prose.")],
+        base: store.book.head,
+        origin: .writer))
+    fixture.settle()
+    XCTAssertEqual(store.activeDocumentDisplayTitle, "First line heading")
+    XCTAssertNil(store.activeDocumentCustomTitle)
+
+    final class Recorder: @unchecked Sendable {
+      private let lock = NSLock()
+      private var _round = 0
+      private var _firstRequestBody = ""
+
+      var firstRequestBody: String { lock.withLock { _firstRequestBody } }
+
+      func nextRound(body: String) -> Int {
+        lock.withLock {
+          _round += 1
+          if _round == 1 { _firstRequestBody = body }
+          return _round
+        }
+      }
+    }
+    let recorder = Recorder()
+
+    let started = store.sendAssistantMessage(
+      prompt: "Suggest a punchy title.",
+      selection: NSRange(location: 0, length: 0),
+      provider: .openAI,
+      model: "gpt-4o",
+      key: "sk-test",
+      transport: { request in
+        let body = String(decoding: request.httpBody ?? Data(), as: UTF8.self)
+        let round = recorder.nextRound(body: body)
+        let http = HTTPURLResponse(
+          url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+        if round == 1 {
+          let payload = """
+            {"choices":[{"message":{"role":"assistant","content":null,"tool_calls":[
+              {"id":"call_rename","type":"function","function":{"name":"propose_rename","arguments":"{\\"title\\":\\"Scribe's Notes\\"}"}}
+            ]}}]}
+            """
+          return (Data(payload.utf8), http)
+        }
+        let payload =
+          #"{"choices":[{"message":{"role":"assistant","content":"Here is a shorter title."}}]}"#
+        return (Data(payload.utf8), http)
+      })
+    XCTAssertTrue(started)
+
+    let deadline = Date().addingTimeInterval(2.0)
+    while Date() < deadline && store.isSendingAssistantRequest {
+      try? await Task.sleep(for: .milliseconds(15))
+    }
+    XCTAssertFalse(store.isSendingAssistantRequest)
+    fixture.settle()
+
+    XCTAssertTrue(
+      recorder.firstRequestBody.contains("Document title (auto-derived): First line heading"))
+    let reply = try XCTUnwrap(store.book.messages.last)
+    let renameProposal = try XCTUnwrap(reply.renameProposal)
+    XCTAssertEqual(renameProposal, RenameProposal(title: "Scribe's Notes"))
+
+    // Applying the rename proposal updates the active document title and persists it.
+    XCTAssertTrue(store.applyRenameProposal(renameProposal, messageID: reply.id))
+    fixture.settle()
+    XCTAssertEqual(store.activeDocumentCustomTitle, "Scribe's Notes")
+    XCTAssertEqual(store.activeDocumentDisplayTitle, "Scribe's Notes")
+
+    // Switching to another document must prevent applying doc1's rename proposal to doc2.
+    XCTAssertTrue(store.createNewDocument())
+    let doc2ID = try XCTUnwrap(store.activeDocumentID)
+    XCTAssertNotEqual(doc2ID, doc1ID)
+    XCTAssertTrue(
+      store.commit([.between("", "Second document")], base: store.book.head, origin: .writer))
+    XCTAssertFalse(store.applyRenameProposal(renameProposal, messageID: reply.id))
+    XCTAssertNil(store.activeDocumentCustomTitle)
+    XCTAssertEqual(store.activeDocumentDisplayTitle, "Second document")
+
+    // Clearing custom title via RenameProposal(title: nil) reverts to auto-derived title.
+    XCTAssertTrue(store.openDocument(doc1ID))
+    let clearMsg = Message(
+      fromWriter: false, text: "Revert to first line.", renameProposal: RenameProposal(title: nil))
+    XCTAssertTrue(store.appendMessage(clearMsg))
+    XCTAssertTrue(store.applyRenameProposal(RenameProposal(title: nil), messageID: clearMsg.id))
+    XCTAssertNil(store.activeDocumentCustomTitle)
+    XCTAssertEqual(store.activeDocumentDisplayTitle, "First line heading")
+
+    // Reloading doc1 from SQLite confirms both rename proposals persisted cleanly.
+    XCTAssertTrue(store.openDocument(doc2ID))
+    XCTAssertTrue(store.openDocument(doc1ID))
+    XCTAssertEqual(
+      store.book.messages.compactMap(\.renameProposal),
+      [RenameProposal(title: "Scribe's Notes"), RenameProposal(title: nil)])
+  }
 }
 
 // MARK: - Reusable Test Fixture
