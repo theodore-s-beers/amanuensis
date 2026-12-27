@@ -323,7 +323,8 @@ enum HistoryTimeline {
   }
 
   private static func formatSnippetText(_ text: String, maxLength: Int) -> String {
-    let collapsed = text
+    let collapsed =
+      text
       .replacingOccurrences(of: "\r\n", with: " ")
       .replacingOccurrences(of: "\n", with: " ")
       .replacingOccurrences(of: "\r", with: " ")

@@ -448,14 +448,16 @@ struct ProposalPreviewSheet: View {
       ContentUnavailableView(
         "No differences",
         systemImage: "checkmark.circle",
-        description: Text("This proposal makes no changes to the document."))
-        .padding(.top, 24)
+        description: Text("This proposal makes no changes to the document.")
+      )
+      .padding(.top, 24)
     } else if diff.lines.isEmpty {
       ContentUnavailableView(
         "Encoding difference",
         systemImage: "character.book.closed",
-        description: Text("This proposal changes Unicode normalization or byte encoding only."))
-        .padding(.top, 24)
+        description: Text("This proposal changes Unicode normalization or byte encoding only.")
+      )
+      .padding(.top, 24)
     } else {
       LazyVStack(alignment: .leading, spacing: 0) {
         ForEach(diff.lines) { line in

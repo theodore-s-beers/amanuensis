@@ -387,6 +387,7 @@ struct AgentToolRunner: Sendable {
 
   // MARK: - Tool Handlers
 
+  // swift-format-ignore: AlwaysUseLowerCamelCase
   private struct LineSliceArgs: Decodable {
     let start_line: Int?
     let end_line: Int?
@@ -419,6 +420,7 @@ struct AgentToolRunner: Sendable {
     ])
   }
 
+  // swift-format-ignore: AlwaysUseLowerCamelCase
   private struct ListRevisionsArgs: Decodable {
     let limit: Int?
     let offset: Int?
@@ -477,6 +479,7 @@ struct AgentToolRunner: Sendable {
     ])
   }
 
+  // swift-format-ignore: AlwaysUseLowerCamelCase
   private struct GetRevisionArgs: Decodable {
     let revision_id: String
     let start_line: Int?
@@ -504,6 +507,7 @@ struct AgentToolRunner: Sendable {
     ])
   }
 
+  // swift-format-ignore: AlwaysUseLowerCamelCase
   private struct DiffRevisionsArgs: Decodable {
     let from_revision_id: String
     let to_revision_id: String?
@@ -541,6 +545,7 @@ struct AgentToolRunner: Sendable {
     ])
   }
 
+  // swift-format-ignore: AlwaysUseLowerCamelCase
   private struct SearchHistoryArgs: Decodable {
     let query: String
     let case_sensitive: Bool?
@@ -592,6 +597,7 @@ struct AgentToolRunner: Sendable {
     ])
   }
 
+  // swift-format-ignore: AlwaysUseLowerCamelCase
   private struct ProposeEditsArgs: Decodable {
     struct Source: Decodable {
       let revision_id: String
@@ -725,6 +731,7 @@ struct AgentToolRunner: Sendable {
     ])
   }
 
+  // swift-format-ignore: AlwaysUseLowerCamelCase
   private struct ProposeRestoreArgs: Decodable {
     let revision_id: String
     let base_revision_id: String?
@@ -763,6 +770,7 @@ struct AgentToolRunner: Sendable {
     ])
   }
 
+  // swift-format-ignore: AlwaysUseLowerCamelCase
   private struct ProposeRenameArgs: Decodable {
     let title: String
     let replace_existing: Bool?

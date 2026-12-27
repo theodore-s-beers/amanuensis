@@ -433,7 +433,8 @@ final class EditorIntegrationTests: XCTestCase {
     XCTAssertLessThanOrEqual(
       chatDistanceFromBottom(),
       4.0,
-      "Expected proposal card to remain fully visible after dismissing assistant focus, gap=\(chatDistanceFromBottom())pt")
+      "Expected proposal card to remain fully visible after dismissing assistant focus, gap=\(chatDistanceFromBottom())pt"
+    )
 
     // Selecting text adds the selection-context bar above the composer, shrinking the scroll view
     // by ~22pt; the proposal card bottom must stay visible rather than being clipped by that bar.
@@ -444,7 +445,8 @@ final class EditorIntegrationTests: XCTestCase {
     XCTAssertLessThanOrEqual(
       chatDistanceFromBottom(),
       4.0,
-      "Expected proposal card to remain fully visible after switching panes with selection context, gap=\(chatDistanceFromBottom())pt")
+      "Expected proposal card to remain fully visible after switching panes with selection context, gap=\(chatDistanceFromBottom())pt"
+    )
     fixture.controller.selectedPassage = nil
     fixture.settle(ticks: 10)
 
@@ -492,7 +494,8 @@ final class EditorIntegrationTests: XCTestCase {
     let tailHighlightFrame = try XCTUnwrap(textView.activeHighlightFrame)
     XCTAssertTrue(
       textView.bounds.intersects(tailHighlightFrame),
-      "Expected bottom-of-document highlight \(tailHighlightFrame) to intersect visible bounds \(textView.bounds)")
+      "Expected bottom-of-document highlight \(tailHighlightFrame) to intersect visible bounds \(textView.bounds)"
+    )
 
     let headTarget = "Line 1: sample paragraph content here."
     let headProposal = Proposal(
@@ -505,7 +508,8 @@ final class EditorIntegrationTests: XCTestCase {
     let headHighlightFrame = try XCTUnwrap(textView.activeHighlightFrame)
     XCTAssertTrue(
       textView.bounds.intersects(headHighlightFrame),
-      "Expected top-of-document highlight \(headHighlightFrame) to intersect visible bounds \(textView.bounds)")
+      "Expected top-of-document highlight \(headHighlightFrame) to intersect visible bounds \(textView.bounds)"
+    )
 
     // Deferred highlight when applying a multi-edit spanning lines 1 and 100 while Assistant is
     // focused, then returning focus to Document: highlight must land inside the focused viewport.
@@ -558,7 +562,8 @@ final class EditorIntegrationTests: XCTestCase {
     }
     XCTAssertTrue(
       reachedSettledHighlight,
-      "Expected deferred highlight to settle inside focused viewport; frame=\(String(describing: textView.activeHighlightFrame)) bounds=\(textView.bounds)")
+      "Expected deferred highlight to settle inside focused viewport; frame=\(String(describing: textView.activeHighlightFrame)) bounds=\(textView.bounds)"
+    )
   }
 
   // MARK: - 8. Multi-document switching, Trash, and in-flight request cancellation
@@ -1011,13 +1016,13 @@ private final class EditorFixture {
     let sql =
       enabled
       ? """
-        CREATE TRIGGER IF NOT EXISTS fail_revision_insert
-        BEFORE INSERT ON revisions
-        WHEN NEW.origin = 'writer'
-        BEGIN
-          SELECT RAISE(ABORT, 'simulated write failure');
-        END;
-        """
+      CREATE TRIGGER IF NOT EXISTS fail_revision_insert
+      BEFORE INSERT ON revisions
+      WHEN NEW.origin = 'writer'
+      BEGIN
+        SELECT RAISE(ABORT, 'simulated write failure');
+      END;
+      """
       : "DROP TRIGGER IF EXISTS fail_revision_insert;"
     guard sqlite3_exec(rawDB, sql, nil, nil, nil) == SQLITE_OK else {
       let message = String(cString: sqlite3_errmsg(rawDB))

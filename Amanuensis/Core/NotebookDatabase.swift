@@ -710,10 +710,11 @@ final class NotebookDatabase {
 
   func permanentlyDeleteTrashedDocument(_ documentID: UUID) throws {
     try transaction {
-      let isTrashed: Bool = try querySingle(
-        "SELECT 1 FROM documents WHERE id = ? AND deleted_at IS NOT NULL;",
-        bind: { stmt in try bindText(stmt, 1, documentID.uuidString) }
-      ) { _ in true } ?? false
+      let isTrashed: Bool =
+        try querySingle(
+          "SELECT 1 FROM documents WHERE id = ? AND deleted_at IS NOT NULL;",
+          bind: { stmt in try bindText(stmt, 1, documentID.uuidString) }
+        ) { _ in true } ?? false
       guard isTrashed else { throw NotebookError.invalidHistory }
       try deleteDocumentRows(id: documentID)
       try setNeedsPurgeFlag(true)
@@ -917,17 +918,18 @@ final class NotebookDatabase {
   }
 
   private func verifyNoOrphanedRows() throws {
-    let orphanCount = try querySingle(
-      """
-      SELECT
-        (SELECT COUNT(*) FROM revisions WHERE document_id NOT IN (SELECT id FROM documents))
-        + (SELECT COUNT(*) FROM messages WHERE document_id NOT IN (SELECT id FROM documents))
-        + (SELECT COUNT(*) FROM edits WHERE revision_id NOT IN (SELECT id FROM revisions))
-        + (SELECT COUNT(*) FROM proposal_edits WHERE message_id NOT IN (SELECT id FROM messages));
-      """
-    ) { stmt in
-      sqlite3_column_int64(stmt, 0)
-    } ?? 0
+    let orphanCount =
+      try querySingle(
+        """
+        SELECT
+          (SELECT COUNT(*) FROM revisions WHERE document_id NOT IN (SELECT id FROM documents))
+          + (SELECT COUNT(*) FROM messages WHERE document_id NOT IN (SELECT id FROM documents))
+          + (SELECT COUNT(*) FROM edits WHERE revision_id NOT IN (SELECT id FROM revisions))
+          + (SELECT COUNT(*) FROM proposal_edits WHERE message_id NOT IN (SELECT id FROM messages));
+        """
+      ) { stmt in
+        sqlite3_column_int64(stmt, 0)
+      } ?? 0
     guard orphanCount == 0 else { throw NotebookError.invalidHistory }
   }
 
@@ -938,9 +940,10 @@ final class NotebookDatabase {
   }
 
   private func migrateSchema() throws {
-    var version = try querySingle("PRAGMA user_version;") { stmt in
-      sqlite3_column_int(stmt, 0)
-    } ?? 0
+    var version =
+      try querySingle("PRAGMA user_version;") { stmt in
+        sqlite3_column_int(stmt, 0)
+      } ?? 0
 
     if version == 0 {
       try transaction {
@@ -1257,10 +1260,11 @@ final class NotebookDatabase {
     var seen: Set<UUID> = []
     var matching: [UUID] = []
     for id in candidateIDs where seen.insert(id).inserted {
-      let isTrashed: Bool = try querySingle(
-        "SELECT 1 FROM documents WHERE id = ? AND deleted_at IS NOT NULL;",
-        bind: { stmt in try bindText(stmt, 1, id.uuidString) }
-      ) { _ in true } ?? false
+      let isTrashed: Bool =
+        try querySingle(
+          "SELECT 1 FROM documents WHERE id = ? AND deleted_at IS NOT NULL;",
+          bind: { stmt in try bindText(stmt, 1, id.uuidString) }
+        ) { _ in true } ?? false
       if isTrashed {
         matching.append(id)
       }

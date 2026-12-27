@@ -209,7 +209,8 @@ struct MarkdownBlocksTests {
     let wideTable = "\(wideHeaders)\n\(wideDelims)\n1 | 2"
     let wideBlocks = MarkdownBlocks.parse(wideTable)
     #expect(wideBlocks.count == 1)
-    if case .paragraph = wideBlocks[0] {} else {
+    if case .paragraph = wideBlocks[0] {
+    } else {
       Issue.record("Expected oversized-column table to fall back to paragraph, got \(wideBlocks)")
     }
 

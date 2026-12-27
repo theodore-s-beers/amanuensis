@@ -130,8 +130,7 @@ enum UndoGrouping {
     var edges: [(parent: UUID, child: UUID)] = [(parent: book.head, child: firstChild.id)]
     var deleteDirection: DeleteDirection?
 
-    while let next = nextChild(of: current.id, in: childrenByParent, preferredChild: preferredChild)
-    {
+    while let next = nextChild(of: current.id, in: childrenByParent, preferredChild: preferredChild) {
       let currentChildCount = childrenByParent[current.id]?.count ?? 0
       guard
         canCoalesce(

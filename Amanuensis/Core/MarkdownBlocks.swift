@@ -31,7 +31,8 @@ enum MarkdownBlocks {
 
   static func parse(_ source: String) -> [Block] {
     guard !source.isEmpty else { return [] }
-    let normalized = source
+    let normalized =
+      source
       .replacingOccurrences(of: "\r\n", with: "\n")
       .replacingOccurrences(of: "\r", with: "\n")
     let lines = normalized.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)

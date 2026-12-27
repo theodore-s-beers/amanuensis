@@ -7,7 +7,7 @@ import UIKit
 struct MarkdownMessageView: View, Equatable {
   let text: String
 
-  static func == (lhs: Self, rhs: Self) -> Bool {
+  nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
     lhs.text == rhs.text
   }
 

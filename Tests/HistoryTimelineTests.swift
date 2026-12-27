@@ -92,14 +92,17 @@ struct HistoryTimelineTests {
 
     // Branch A (will become abandoned).
     try book.commit([.between("ab", "abX")], base: book.head, origin: .writer, date: t0.addingTimeInterval(3))
-    try book.commit([.between("abX", "abXY")], base: book.head, origin: .writer, date: t0.addingTimeInterval(4))
+    try book.commit(
+      [.between("abX", "abXY")], base: book.head, origin: .writer, date: t0.addingTimeInterval(4))
     let abandonedLeaf = book.head
 
     // Return to branchPoint and create Branch B (linear 3-edit burst).
     try book.checkout(branchPoint)
-    try book.commit([.between("ab", "ab1")], base: book.head, origin: .writer, date: t0.addingTimeInterval(10))
+    try book.commit(
+      [.between("ab", "ab1")], base: book.head, origin: .writer, date: t0.addingTimeInterval(10))
     let midHead = book.head
-    try book.commit([.between("ab1", "ab12")], base: book.head, origin: .writer, date: t0.addingTimeInterval(11))
+    try book.commit(
+      [.between("ab1", "ab12")], base: book.head, origin: .writer, date: t0.addingTimeInterval(11))
     let branchBLeaf = book.head
 
     // While head is at branchBLeaf:

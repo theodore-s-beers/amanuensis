@@ -725,7 +725,8 @@ struct AssistantClient: Sendable {
     else {
       return nil
     }
-    let cleaned = raw
+    let cleaned =
+      raw
       .replacingOccurrences(of: "\r", with: " ")
       .replacingOccurrences(of: "\n", with: " ")
       .split(whereSeparator: { $0.isWhitespace })

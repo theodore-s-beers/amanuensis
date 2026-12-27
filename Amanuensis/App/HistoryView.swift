@@ -221,7 +221,8 @@ struct HistoryView: View {
                   {
                     inspectedEntry = entry
                   }
-                })
+                }
+              )
               .listRowBackground(Theme.background)
               .listRowSeparatorTint(Theme.border)
             }
@@ -627,14 +628,16 @@ private struct RevisionDetailView: View {
       ContentUnavailableView(
         "No differences",
         systemImage: "checkmark.circle",
-        description: Text(emptyMessage))
-        .padding(.top, 24)
+        description: Text(emptyMessage)
+      )
+      .padding(.top, 24)
     } else if diff.lines.isEmpty {
       ContentUnavailableView(
         "Encoding difference",
         systemImage: "character.book.closed",
-        description: Text("The text differs only in Unicode normalization or byte encoding."))
-        .padding(.top, 24)
+        description: Text("The text differs only in Unicode normalization or byte encoding.")
+      )
+      .padding(.top, 24)
     } else {
       VStack(alignment: .leading, spacing: 0) {
         Text(summary)
@@ -737,8 +740,8 @@ struct DiffLineRow: View {
   }
 }
 
-private extension HistoryTimeline.Entry {
-  var displayTitle: String {
+extension HistoryTimeline.Entry {
+  fileprivate var displayTitle: String {
     if isRoot { return "New document" }
     switch origin {
     case .writer:

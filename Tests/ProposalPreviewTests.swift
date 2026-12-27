@@ -136,12 +136,13 @@ struct ProposalPreviewTests {
     #expect(reply.proposal?.edits.count == 1)
 
     let recorded = progressEvents.withLock { $0 }
-    #expect(recorded == [
-      .thinking,
-      .runningTool(name: "search_history", detail: "cedar"),
-      .runningTool(name: "propose_edits", detail: nil),
-      .thinking,
-    ])
+    #expect(
+      recorded == [
+        .thinking,
+        .runningTool(name: "search_history", detail: "cedar"),
+        .runningTool(name: "propose_edits", detail: nil),
+        .thinking,
+      ])
     #expect(recorded[1].displayText == "Searching history for “cedar”…")
 
     // Verify URLError.cancelled maps cleanly to CancellationError.
@@ -248,7 +249,8 @@ struct ProposalPreviewTests {
     var reader: OpaquePointer?
     #expect(sqlite3_open_v2(dbURL.path, &reader, SQLITE_OPEN_READONLY, nil) == SQLITE_OK)
     defer { if let reader { sqlite3_close_v2(reader) } }
-    #expect(sqlite3_exec(reader, "BEGIN TRANSACTION; SELECT COUNT(*) FROM messages;", nil, nil, nil) == SQLITE_OK)
+    #expect(
+      sqlite3_exec(reader, "BEGIN TRANSACTION; SELECT COUNT(*) FROM messages;", nil, nil, nil) == SQLITE_OK)
 
     #expect(throws: StorageError.self) {
       try retryDB.clearMessages(in: &retryBook)
@@ -279,7 +281,8 @@ struct ProposalPreviewTests {
     let autoPurgeSecret = "AUTO_PURGE_ON_REOPEN_SECRET_9914"
     try stillBlockedDB.appendMessage(
       Message(fromWriter: true, text: autoPurgeSecret), in: &retryBook)
-    #expect(sqlite3_exec(reader, "BEGIN TRANSACTION; SELECT COUNT(*) FROM messages;", nil, nil, nil) == SQLITE_OK)
+    #expect(
+      sqlite3_exec(reader, "BEGIN TRANSACTION; SELECT COUNT(*) FROM messages;", nil, nil, nil) == SQLITE_OK)
     #expect(throws: StorageError.self) {
       try stillBlockedDB.clearMessages(in: &retryBook)
     }

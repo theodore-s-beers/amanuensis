@@ -72,7 +72,8 @@ extension View {
   func solarizedNavigationBar() -> some View {
     let scheme: ColorScheme
     if #available(iOS 26.0, *) { scheme = .light } else { scheme = .dark }
-    return self
+    return
+      self
       .navigationBarTitleDisplayMode(.inline)
       .toolbarBackground(Theme.navBarBackground, for: .navigationBar)
       .toolbarBackgroundVisibility(.visible, for: .navigationBar)

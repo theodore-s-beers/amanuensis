@@ -133,14 +133,14 @@ struct Workspace: View {
               isActive: focus == .document,
               isVisible: page != .assistant && !isDocumentPeek
             )
-              .frame(
-                width: width,
-                height: settledDocHeight,
-                alignment: .topLeading
-              )
-              .opacity(docContentOpacity)
-              .allowsHitTesting(!isDocumentPeek)
-              .accessibilityHidden(page == .assistant || isDocumentPeek)
+            .frame(
+              width: width,
+              height: settledDocHeight,
+              alignment: .topLeading
+            )
+            .opacity(docContentOpacity)
+            .allowsHitTesting(!isDocumentPeek)
+            .accessibilityHidden(page == .assistant || isDocumentPeek)
 
             if isDocumentPeek {
               documentPeekStrip(height: peekHeight)
@@ -164,14 +164,14 @@ struct Workspace: View {
               isActive: focus == .assistant,
               isVisible: page != .document && !isAssistantPeek
             )
-              .frame(
-                width: width,
-                height: settledConvHeight,
-                alignment: .topLeading
-              )
-              .opacity(convContentOpacity)
-              .allowsHitTesting(!isAssistantPeek)
-              .accessibilityHidden(page == .document || isAssistantPeek)
+            .frame(
+              width: width,
+              height: settledConvHeight,
+              alignment: .topLeading
+            )
+            .opacity(convContentOpacity)
+            .allowsHitTesting(!isAssistantPeek)
+            .accessibilityHidden(page == .document || isAssistantPeek)
           }
           .frame(
             width: width,

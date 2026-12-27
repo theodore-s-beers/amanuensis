@@ -138,9 +138,10 @@ struct DocumentTextView: UIViewRepresentable {
   let pendingCursor: (token: UUID, range: NSRange)?
   let appliedHighlight: DocumentEditorController.AppliedHighlight?
   let isVisible: Bool
-  let onCommit: (
-    _ base: UUID, _ edit: Edit?, _ resultingText: String, _ postCaretUTF8: Int?, _ preCaretUTF8: Int?
-  ) -> UUID?
+  let onCommit:
+    (
+      _ base: UUID, _ edit: Edit?, _ resultingText: String, _ postCaretUTF8: Int?, _ preCaretUTF8: Int?
+    ) -> UUID?
   let onSelectionChange: (_ revision: UUID, _ range: NSRange) -> Void
   let onUndo: () -> Void
   let onRedo: () -> Void
