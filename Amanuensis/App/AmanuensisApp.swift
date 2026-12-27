@@ -19,7 +19,10 @@ struct AmanuensisApp: App {
 
 @MainActor
 final class EditorStore: ObservableObject {
-  @Published private(set) var book = Notebook()
+  @Published private(set) var book = Notebook() {
+    didSet { refreshDocumentStatsIfNeeded() }
+  }
+  private(set) var documentStats = DocumentStats.empty
   @Published private(set) var activeDocumentID: UUID?
   @Published private(set) var activeDocumentSummary: DocumentSummary?
   @Published private(set) var activeDocuments: [DocumentSummary] = []
@@ -32,6 +35,7 @@ final class EditorStore: ObservableObject {
   @Published private(set) var documentSwitchGeneration = 0
 
   private var database: NotebookDatabase?
+  private var cachedStatsHead: UUID?
   private var redoTrail: [UUID: UUID] = [:]
   private var preEditCursorUTF8: [UUID: Int] = [:]
   private var postEditCursorUTF8: [UUID: Int] = [:]
@@ -97,6 +101,7 @@ final class EditorStore: ObservableObject {
         url: databaseURL, migratingLegacyJSON: legacyJSONURL)
       self.database = database
       book = loaded
+      refreshDocumentStatsIfNeeded()
       activeDocumentID = database.activeDocumentID
       needsDataPurge = database.needsPurge
       refreshLibrary()
@@ -560,6 +565,12 @@ final class EditorStore: ObservableObject {
       self.error = error.localizedDescription
       return false
     }
+  }
+
+  private func refreshDocumentStatsIfNeeded() {
+    guard book.head != cachedStatsHead else { return }
+    cachedStatsHead = book.head
+    documentStats = DocumentStats(text: book.text)
   }
 
   private func mutate(_ change: (NotebookDatabase, inout Notebook) throws -> Bool) -> Bool {

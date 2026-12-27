@@ -1085,4 +1085,31 @@ struct NotebookTests {
     #expect(reloaded.messages[2].proposal == nil)
     #expect(reloaded.messages[2].renameProposal == RenameProposal(title: nil))
   }
+
+  @Test func testDocumentStatsCountsWordsAndCharacters() {
+    let empty = DocumentStats(text: "")
+    #expect(empty == .empty)
+    let zero = 0.formatted(.number)
+    #expect(empty.accessibilitySummary == "\(zero) words, \(zero) characters")
+
+    let single = DocumentStats(text: "A")
+    #expect(single == DocumentStats(words: 1, characters: 1))
+    let one = 1.formatted(.number)
+    #expect(single.accessibilitySummary == "\(one) word, \(one) character")
+
+    // Punctuation-only tokens (em-dash) do not inflate word count; contractions stay one word.
+    let prose = DocumentStats(text: "Don't stop — keep writing!\nSecond line 👩🏽‍💻")
+    #expect(prose.words == 6)
+    #expect(prose.characters == 40)
+
+    // CRLF counts as 1 grapheme cluster per break.
+    let crlf = DocumentStats(text: "Line 1\r\nLine 2\r\n")
+    #expect(crlf.words == 4)
+    #expect(crlf.characters == 14)
+
+    // Whitespace-only text has 0 words while preserving character count.
+    let whitespace = DocumentStats(text: "  \n ")
+    #expect(whitespace.words == 0)
+    #expect(whitespace.characters == 4)
+  }
 }

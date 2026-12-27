@@ -145,6 +145,50 @@ struct Message: Identifiable, Codable, Sendable {
   var renameProposal: RenameProposal? = nil
 }
 
+struct DocumentStats: Sendable, Equatable {
+  static let empty = Self(words: 0, characters: 0)
+
+  let words: Int
+  let characters: Int
+
+  init(words: Int, characters: Int) {
+    self.words = words
+    self.characters = characters
+  }
+
+  init(text: String) {
+    guard !text.isEmpty else {
+      self = .empty
+      return
+    }
+    var wordCount = 0
+    text.enumerateSubstrings(
+      in: text.startIndex..<text.endIndex,
+      options: [.byWords, .substringNotRequired]
+    ) { _, _, _, _ in
+      wordCount += 1
+    }
+    self.words = wordCount
+    self.characters = text.count
+  }
+
+  var compactSummary: String {
+    "\(words.formatted(.number)) w · \(characters.formatted(.number)) ch"
+  }
+
+  var shortSummary: String {
+    "\(words.formatted(.number)) w"
+  }
+
+  var accessibilitySummary: String {
+    let wordCount = words.formatted(.number)
+    let charCount = characters.formatted(.number)
+    let w = words == 1 ? "\(wordCount) word" : "\(wordCount) words"
+    let c = characters == 1 ? "\(charCount) character" : "\(charCount) characters"
+    return "\(w), \(c)"
+  }
+}
+
 struct Notebook: Codable, Sendable {
   private(set) var revisions: [Revision]
   private(set) var head: UUID

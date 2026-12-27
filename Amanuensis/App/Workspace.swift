@@ -468,7 +468,11 @@ struct Workspace: View {
   }
 
   @ViewBuilder
-  private func paneHeader(title: String, isActive: Bool) -> some View {
+  private func paneHeader<Trailing: View>(
+    title: String,
+    isActive: Bool,
+    @ViewBuilder trailing: () -> Trailing = { EmptyView() }
+  ) -> some View {
     VStack(spacing: 0) {
       Rectangle()
         .fill(isActive ? Theme.accent : Color.clear)
@@ -482,7 +486,10 @@ struct Workspace: View {
         Text(title)
           .font(.caption.weight(.semibold))
           .foregroundStyle(isActive ? Theme.accent : Theme.secondaryText)
-        Spacer()
+          .lineLimit(1)
+          .minimumScaleFactor(0.5)
+        Spacer(minLength: 8)
+        trailing()
       }
       .padding(.horizontal, 16)
       .padding(.vertical, 6)
@@ -493,22 +500,43 @@ struct Workspace: View {
   }
 
   @ViewBuilder
-  private func paneHeaderSlot(title: String, isActive: Bool, isFocused: Bool) -> some View {
+  private func paneHeaderSlot<Trailing: View>(
+    title: String,
+    isActive: Bool,
+    isFocused: Bool,
+    @ViewBuilder trailing: () -> Trailing = { EmptyView() }
+  ) -> some View {
     Group {
       if isFocused && verticalSizeClass == .compact {
         if isActive {
           Rectangle().fill(Theme.accent).frame(height: 2)
         }
       } else {
-        paneHeader(title: title, isActive: isActive)
+        paneHeader(title: title, isActive: isActive, trailing: trailing)
       }
     }
     .transition(.opacity)
   }
 
+  private var documentStatsLabel: some View {
+    let stats = store.documentStats
+    return ViewThatFits(in: .horizontal) {
+      Text(stats.compactSummary)
+      Text(stats.shortSummary)
+        .minimumScaleFactor(0.5)
+    }
+    .font(.caption.monospacedDigit())
+    .foregroundStyle(Theme.secondaryText)
+    .lineLimit(1)
+    .accessibilityElement(children: .ignore)
+    .accessibilityLabel(stats.accessibilitySummary)
+  }
+
   private func documentPane(isActive: Bool, isVisible: Bool) -> some View {
     VStack(spacing: 0) {
-      paneHeaderSlot(title: "Document", isActive: isActive, isFocused: editor.documentFocused)
+      paneHeaderSlot(title: "Document", isActive: isActive, isFocused: editor.documentFocused) {
+        documentStatsLabel
+      }
       DocumentTextView(
         text: store.book.text,
         revision: store.book.head,
