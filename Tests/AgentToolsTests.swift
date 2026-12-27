@@ -322,16 +322,31 @@ struct AgentToolsTests {
     try book.commit([.between("", "Side branch")], base: root, origin: .writer)
     try book.checkout(rev2)
 
-    // Select "draft" using UTF-16 NSRange (note emoji is 7 UTF-16 code units, 17 UTF-8 bytes).
+    // Select "draft" using UTF-16 NSRange (note emoji is 7 UTF-16 code units, 17 UTF-8 bytes)
+    // and verify selection-relative insertions resolve exact UTF-8 offsets.
     let nsRange = (book.text as NSString).range(of: "draft")
     var runner = AgentToolRunner(book: book, selection: nsRange)
 
-    let sel = try decodeJSON(runner.execute(name: "get_selection", argumentsJSON: "null"))
-    #expect(sel["text"] == .string("draft"))
-    #expect(sel["is_empty"] == .bool(false))
+    let unknownSel = try decodeJSON(runner.execute(name: "get_selection", argumentsJSON: "{}"))
+    if case .string(let message) = unknownSel["error"] {
+      #expect(message.contains("Unknown tool"))
+    } else {
+      Issue.record("Expected get_selection to be rejected as an unknown tool")
+    }
+
+    let selEdit = try decodeJSON(
+      runner.execute(
+        name: "propose_edits",
+        argumentsJSON:
+          #"{"edits":[{"old_text":"","new_text":"[","insert_at":"before_selection"},{"old_text":"","new_text":"]","insert_at":"after_selection"}]}"#
+      ))
+    #expect(selEdit["status"] == .string("staged"))
+    let staged = try #require(runner.stagedProposal)
     let expectedStart = "First 👩🏽‍💻 ".utf8.count
-    #expect(sel["utf8_start"] == .int(expectedStart))
-    #expect(sel["utf8_end"] == .int(expectedStart + "draft".utf8.count))
+    #expect(staged.edits.map(\.offset) == [expectedStart, expectedStart + "[draft".utf8.count])
+    var applied = book
+    try applied.commit(staged.edits, base: staged.base, origin: .assistant)
+    #expect(applied.text == "First 👩🏽‍💻 [draft]\nNew line")
 
     let docSlice = try decodeJSON(
       runner.execute(name: "get_document", argumentsJSON: "{\"start_line\":2,\"end_line\":2}"))
@@ -1174,7 +1189,7 @@ struct AgentToolsTests {
                   "tool_calls": [{
                     "id": "call_gemini_1",
                     "type": "function",
-                    "function": {"name": "get_selection", "arguments": "{}"},
+                    "function": {"name": "get_document", "arguments": "{}"},
                     "extra_content": {"google": {"thought_signature": "sig-abc-123"}}
                   }]
                 }
@@ -1192,7 +1207,7 @@ struct AgentToolsTests {
           }
           if let toolMsg = messages.first(where: { ($0["role"] as? String) == "tool" }),
             (toolMsg["tool_call_id"] as? String) == "call_gemini_1",
-            (toolMsg["name"] as? String) == "get_selection"
+            (toolMsg["name"] as? String) == "get_document"
           {
             toolMessageHasName = true
           }
@@ -1270,7 +1285,7 @@ struct AgentToolsTests {
                   "content": null,
                   "tool_calls": [{
                     "type": "function",
-                    "function": {"name": "get_selection", "arguments": "{}"}
+                    "function": {"name": "get_document", "arguments": "{}"}
                   }]
                 }
               }]
@@ -1283,7 +1298,7 @@ struct AgentToolsTests {
             echoedAssistantName = true
           }
           if let toolMsg = messages.first(where: { ($0["role"] as? String) == "tool" }),
-            (toolMsg["name"] as? String) == "get_selection",
+            (toolMsg["name"] as? String) == "get_document",
             toolMsg["tool_call_id"] == nil
           {
             toolMessageHasNameWithoutID = true
@@ -1329,7 +1344,7 @@ struct AgentToolsTests {
                 "content": null,
                 "tool_calls": [{
                   "type": "function",
-                  "function": {"name": "get_selection", "arguments": "{}"}
+                  "function": {"name": "get_document", "arguments": "{}"}
                 }]
               }
             }]
@@ -1757,5 +1772,90 @@ struct AgentToolsTests {
     #expect(firstBody.contains("[Staged rename proposal: \\\"Earlier Title\\\"]"))
     let secondBody = try #require(recorder.requests.last)
     #expect(secondBody.contains("Roman Scribes"))
+  }
+
+  @Test func testAssistantClientIncludesSelectionAndCaretPositionInContext() async throws {
+    var book = Notebook()
+    let text = "Keep this. 🪶 Keep this.\r\nSecond line\nThird line"
+    try book.commit([.between("", text)], base: book.head, origin: .writer)
+    book.messages.append(Message(fromWriter: true, text: "Rewrite the selected text."))
+
+    final class Recorder: @unchecked Sendable {
+      var lastBody = ""
+    }
+    let recorder = Recorder()
+    let client = AssistantClient(
+      provider: .openAI,
+      model: "gpt-4o",
+      key: "sk-test",
+      transport: { request in
+        recorder.lastBody = String(decoding: request.httpBody ?? Data(), as: UTF8.self)
+        let http = HTTPURLResponse(
+          url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+        let payload = #"{"choices":[{"message":{"role":"assistant","content":"Done."}}]}"#
+        return (Data(payload.utf8), http)
+      })
+
+    let nsText = text as NSString
+    let firstOcc = nsText.range(of: "Keep this.")
+    let secondOcc = nsText.range(
+      of: "Keep this.",
+      range: NSRange(location: NSMaxRange(firstOcc), length: nsText.length - NSMaxRange(firstOcc)))
+
+    _ = try await client.reply(in: book, selection: firstOcc)
+    let firstBody = recorder.lastBody
+    #expect(firstBody.contains("Selection range: line 1, UTF-8 bytes 0..<10 (end exclusive)"))
+    #expect(firstBody.contains("Current selection:\\nKeep this."))
+
+    _ = try await client.reply(in: book, selection: secondOcc)
+    let secondBody = recorder.lastBody
+    #expect(secondBody.contains("Selection range: line 1, UTF-8 bytes 16..<26 (end exclusive)"))
+    #expect(secondBody.contains("Current selection:\\nKeep this."))
+    #expect(firstBody != secondBody)
+
+    // Caret-only positions also disambiguate without emitting a "Current selection:" block.
+    _ = try await client.reply(in: book, selection: NSRange(location: secondOcc.location, length: 0))
+    let caretBody = recorder.lastBody
+    #expect(caretBody.contains("Caret position: line 1, UTF-8 byte 16"))
+    #expect(!caretBody.contains("Current selection:"))
+
+    // Multi-line selection across CRLF and LF reports exact 1-based line bounds.
+    let multiStart = nsText.range(of: "Second").location
+    let multiRange = NSRange(location: multiStart, length: nsText.length - multiStart)
+    let multiContext = try #require(SelectionContext(selection: multiRange, in: text))
+    #expect(multiContext.startLine == 2)
+    #expect(multiContext.endLine == 3)
+
+    // Partial surrogate-pair selection (half of 🪶) does not crash and yields unavailable selection.
+    var emojiBook = Notebook()
+    try emojiBook.commit([.between("", "🪶 Hello")], base: emojiBook.head, origin: .writer)
+    emojiBook.messages.append(Message(fromWriter: true, text: "Check selection."))
+    let partialSurrogate = NSRange(location: 0, length: 1)
+    #expect(SelectionContext(selection: partialSurrogate, in: emojiBook.text) == nil)
+    _ = try await client.reply(in: emojiBook, selection: partialSurrogate)
+    #expect(!recorder.lastBody.contains("Caret position:"))
+    #expect(!recorder.lastBody.contains("Selection range:"))
+    #expect(!recorder.lastBody.contains("Current selection:"))
+
+    // Unavailable/cleared selection (nil) omits positional info and rejects selection-relative inserts.
+    _ = try await client.reply(in: emojiBook, selection: nil)
+    #expect(!recorder.lastBody.contains("Caret position:"))
+    #expect(!recorder.lastBody.contains("Selection range:"))
+    #expect(!recorder.lastBody.contains("Current selection:"))
+
+    var nilSelRunner = AgentToolRunner(book: emojiBook, selection: nil)
+    for insertAt in ["before_selection", "after_selection"] {
+      let rejected = try decodeJSON(
+        nilSelRunner.execute(
+          name: "propose_edits",
+          argumentsJSON: #"{"edits":[{"old_text":"","new_text":"!","insert_at":"\#(insertAt)"}]}"#
+        ))
+      if case .string(let message) = rejected["error"] {
+        #expect(message.contains("no current selection or caret position"))
+      } else {
+        Issue.record("Expected error for \(insertAt) when selection is unavailable")
+      }
+      #expect(nilSelRunner.stagedProposal == nil)
+    }
   }
 }

@@ -22,21 +22,15 @@ final class DocumentEditorController: ObservableObject {
     commitAction?() ?? true
   }
 
-  func assistantSelectionRange(in store: EditorStore) -> NSRange {
+  func assistantSelectionRange(in store: EditorStore) -> NSRange? {
     selectedPassage.flatMap { $0.revision == store.book.head ? $0.range : nil }
-      ?? NSRange(location: 0, length: 0)
   }
 
   func activeSelectedText(in store: EditorStore) -> String? {
-    guard
-      let passage = selectedPassage,
-      passage.revision == store.book.head,
-      passage.range.length > 0,
-      let range = Range(passage.range, in: store.book.text)
-    else {
+    guard let selection = assistantSelectionRange(in: store), selection.length > 0 else {
       return nil
     }
-    return String(store.book.text[range])
+    return SelectionContext(selection: selection, in: store.book.text)?.text
   }
 
   func commitEditorChange(

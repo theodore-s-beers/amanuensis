@@ -74,11 +74,50 @@ struct DocumentTitleContext: Sendable, Equatable {
   var isCustom: Bool { customTitle != nil }
 }
 
+struct SelectionContext: Sendable, Equatable {
+  let utf8Start: Int
+  let utf8End: Int
+  let startLine: Int
+  let endLine: Int
+  let text: String
+
+  var isEmpty: Bool { utf8Start == utf8End }
+
+  init?(selection: NSRange?, in text: String) {
+    guard
+      let selection,
+      let range = Range(selection, in: text),
+      let lowerUTF8 = range.lowerBound.samePosition(in: text.utf8),
+      let upperUTF8 = range.upperBound.samePosition(in: text.utf8)
+    else {
+      return nil
+    }
+    self.utf8Start = text.utf8.distance(from: text.utf8.startIndex, to: lowerUTF8)
+    self.utf8End = text.utf8.distance(from: text.utf8.startIndex, to: upperUTF8)
+    self.text = String(decoding: text.utf8[lowerUTF8..<upperUTF8], as: UTF8.self)
+    self.startLine = Self.lineNumber(at: lowerUTF8, in: text)
+    if lowerUTF8 == upperUTF8 {
+      self.endLine = self.startLine
+    } else {
+      let lastIncluded = text.utf8.index(before: upperUTF8)
+      self.endLine = Self.lineNumber(at: lastIncluded, in: text)
+    }
+  }
+
+  private static func lineNumber(at index: String.UTF8View.Index, in text: String) -> Int {
+    var line = 1
+    for byte in text.utf8[..<index] where byte == 0x0A {
+      line += 1
+    }
+    return line
+  }
+}
+
 struct AgentToolRunner: Sendable {
   static let maxProposedTitleCharacters = 200
 
   let book: Notebook
-  let selection: NSRange
+  let selectionContext: SelectionContext?
   let titleContext: DocumentTitleContext
   private(set) var stagedProposal: Proposal?
   private(set) var stagedRenameProposal: RenameProposal?
@@ -86,9 +125,9 @@ struct AgentToolRunner: Sendable {
   private let branchIDs: Set<UUID>
   private let childCounts: [UUID: Int]
 
-  init(book: Notebook, selection: NSRange, customTitle: String? = nil) {
+  init(book: Notebook, selection: NSRange?, customTitle: String? = nil) {
     self.book = book
-    self.selection = selection
+    self.selectionContext = SelectionContext(selection: selection, in: book.text)
     self.titleContext = DocumentTitleContext(customTitle: customTitle, documentText: book.text)
     self.branchIDs = HistorySearch.currentBranchIDs(in: book)
     self.childCounts = HistorySearch.childCounts(in: book)
@@ -111,14 +150,6 @@ struct AgentToolRunner: Sendable {
             "description": .string("Optional 1-based ending line number (inclusive)."),
           ]),
         ]),
-      ])),
-    ToolDefinition(
-      name: "get_selection",
-      description:
-        "Retrieve the user's current text selection and UTF-8 byte offsets in the current document.",
-      parameters: .object([
-        "type": .string("object"),
-        "properties": .object([:]),
       ])),
     ToolDefinition(
       name: "list_revisions",
@@ -358,8 +389,6 @@ struct AgentToolRunner: Sendable {
       switch name {
       case "get_document":
         payload = try handleGetDocument(data)
-      case "get_selection":
-        payload = handleGetSelection()
       case "list_revisions":
         payload = try handleListRevisions(data)
       case "get_revision":
@@ -406,17 +435,6 @@ struct AgentToolRunner: Sendable {
       "line_count": .int(sliced.totalLines),
       "revision_count": .int(book.revisions.count),
       "sliced": .bool(sliced.sliced),
-    ])
-  }
-
-  private func handleGetSelection() -> JSONValue {
-    let resolved = resolveSelectionUTF8(in: book.text)
-    return .object([
-      "revision_id": .string(book.head.uuidString),
-      "text": .string(resolved.text),
-      "utf8_start": .int(resolved.start),
-      "utf8_end": .int(resolved.end),
-      "is_empty": .bool(resolved.start == resolved.end),
     ])
   }
 
@@ -629,9 +647,8 @@ struct AgentToolRunner: Sendable {
     }
 
     var working = book.text
-    let initialSelection = resolveSelectionUTF8(in: book.text)
-    var selStart = initialSelection.start
-    var selEnd = initialSelection.end
+    var selStart = selectionContext?.utf8Start
+    var selEnd = selectionContext?.utf8End
     var resolvedEdits: [Edit] = []
     resolvedEdits.reserveCapacity(args.edits.count)
 
@@ -647,8 +664,20 @@ struct AgentToolRunner: Sendable {
         switch spec.insert_at {
         case "start": offset = 0
         case "end": offset = working.utf8.count
-        case "before_selection": offset = selStart
-        case "after_selection": offset = selEnd
+        case "before_selection":
+          guard let selStart else {
+            throw ToolArgumentError(
+              "Edit at index \(index): no current selection or caret position is available. Use insert_at 'start' or 'end', or provide old_text context."
+            )
+          }
+          offset = selStart
+        case "after_selection":
+          guard let selEnd else {
+            throw ToolArgumentError(
+              "Edit at index \(index): no current selection or caret position is available. Use insert_at 'start' or 'end', or provide old_text context."
+            )
+          }
+          offset = selEnd
         case nil:
           throw ToolArgumentError(
             "Edit at index \(index): insert_at is required when old_text is empty (start, end, before_selection, or after_selection)."
@@ -693,17 +722,20 @@ struct AgentToolRunner: Sendable {
       resolvedEdits.append(edit)
 
       // Keep tracked selection offsets on valid UTF-8 scalar boundaries across sequential edits.
-      let editStart = edit.offset
-      let editOldEnd = edit.offset + edit.removed.utf8.count
-      let editNewEnd = edit.offset + edit.inserted.utf8.count
-      let delta = edit.inserted.utf8.count - edit.removed.utf8.count
-      selStart = adjustOffset(
-        selStart, editStart: editStart, editOldEnd: editOldEnd,
-        interiorTarget: editStart, delta: delta)
-      selEnd = adjustOffset(
-        selEnd, editStart: editStart, editOldEnd: editOldEnd,
-        interiorTarget: editNewEnd, delta: delta)
-      if selEnd < selStart { selEnd = selStart }
+      if let currentStart = selStart, let currentEnd = selEnd {
+        let editStart = edit.offset
+        let editOldEnd = edit.offset + edit.removed.utf8.count
+        let editNewEnd = edit.offset + edit.inserted.utf8.count
+        let delta = edit.inserted.utf8.count - edit.removed.utf8.count
+        let nextStart = adjustOffset(
+          currentStart, editStart: editStart, editOldEnd: editOldEnd,
+          interiorTarget: editStart, delta: delta)
+        let nextEnd = adjustOffset(
+          currentEnd, editStart: editStart, editOldEnd: editOldEnd,
+          interiorTarget: editNewEnd, delta: delta)
+        selStart = nextStart
+        selEnd = max(nextStart, nextEnd)
+      }
     }
 
     guard working.utf8.count != book.text.utf8.count || !working.utf8.elementsEqual(book.text.utf8)
@@ -902,15 +934,6 @@ struct AgentToolRunner: Sendable {
       throw ToolArgumentError(
         "Stale base_revision_id: current head is \(book.head.uuidString).")
     }
-  }
-
-  private func resolveSelectionUTF8(in text: String) -> (start: Int, end: Int, text: String) {
-    guard let range = Range(selection, in: text) else {
-      return (0, 0, "")
-    }
-    let start = text.utf8.distance(from: text.startIndex, to: range.lowerBound)
-    let end = text.utf8.distance(from: text.startIndex, to: range.upperBound)
-    return (start, end, String(text[range]))
   }
 
   private func sliceText(

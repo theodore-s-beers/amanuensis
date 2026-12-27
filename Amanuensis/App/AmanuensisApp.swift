@@ -417,7 +417,7 @@ final class EditorStore: ObservableObject {
   @discardableResult
   func sendAssistantMessage(
     prompt: String,
-    selection: NSRange,
+    selection: NSRange?,
     provider: Provider,
     model: String,
     key: String,
