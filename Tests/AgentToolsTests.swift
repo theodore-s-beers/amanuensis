@@ -535,6 +535,193 @@ struct AgentToolsTests {
     #expect(overlapBook.text == "banX")
   }
 
+  @Test func testSelectionTargetUsesExactBytesOfRepeatedPassage() throws {
+    let decomposed = "cafe\u{301}"
+    let prefix = "👩🏽‍💻 café / \(decomposed) / "
+    var book = Notebook()
+    try book.commit([.between("", prefix + decomposed)], base: book.head, origin: .writer)
+    let range = NSRange(location: prefix.utf16.count, length: decomposed.utf16.count)
+    var runner = AgentToolRunner(book: book, selection: range)
+
+    // A selection alone must not disambiguate a literal search.
+    let ambiguous = try decodeJSON(
+      runner.execute(
+        name: "propose_edits",
+        argumentsJSON: #"{"edits":[{"old_text":"\#(decomposed)","new_text":"tea"}]}"#))
+    #expect(ambiguous["error"] != nil)
+    #expect(runner.stagedProposal == nil)
+
+    // The NFC spelling matches elsewhere and compares equal in Swift, but its bytes differ.
+    let mismatch = try decodeJSON(
+      runner.execute(
+        name: "propose_edits",
+        argumentsJSON: #"{"edits":[{"target":"selection","old_text":"café","new_text":"tea"}]}"#))
+    #expect(mismatch["error"] != nil)
+    #expect(runner.stagedProposal == nil)
+
+    let result = try decodeJSON(
+      runner.execute(
+        name: "propose_edits",
+        argumentsJSON: """
+          {"edits":[{"target":"selection","old_text":"\(decomposed)","new_text":"café"}]}
+          """))
+    #expect(result["status"] == .string("staged"))
+    let proposal = try #require(runner.stagedProposal)
+    #expect(proposal.edits.map(\.offset) == [prefix.utf8.count])
+    try book.commit(proposal.edits, base: proposal.base, origin: .assistant)
+    #expect(book.text.utf8.elementsEqual((prefix + "café").utf8))
+  }
+
+  @Test func testSelectionTargetTracksSequentialEdits() throws {
+    var book = Notebook()
+    try book.commit([.between("", "🌱")], base: book.head, origin: .writer)
+    let earlier = book.head
+    try book.commit([.between(book.text, "x red red")], base: earlier, origin: .writer)
+    let range = (book.text as NSString).range(of: "red", options: .backwards)
+    var runner = AgentToolRunner(book: book, selection: range)
+    let result = try decodeJSON(
+      runner.execute(
+        name: "propose_edits",
+        argumentsJSON: """
+          {"base_revision_id":"\(book.head.uuidString)","edits":[
+            {"old_text":"x","new_text":"茶"},
+            {"old_text":"","insert_at":"before_selection","new_text":"["},
+            {"target":"selection","old_text":"red","source":{"revision_id":"\(earlier.uuidString)"}},
+            {"old_text":"","insert_at":"after_selection","new_text":"]"},
+            {"target":"selection","old_text":"🌱","new_text":"green"}
+          ]}
+          """))
+    #expect(result["status"] == .string("staged"))
+    let proposal = try #require(runner.stagedProposal)
+    #expect(proposal.base == book.head)
+    let start = "茶 red [".utf8.count
+    #expect(proposal.edits.map(\.offset) == [0, start - 1, start, start + "🌱".utf8.count, start])
+    try book.commit(proposal.edits, base: proposal.base, origin: .assistant)
+    #expect(book.text == "茶 red [green]")
+
+    // Sequential before_selection inserts also keep leading inserts outside the selection consistently.
+    var orderBook = Notebook()
+    try orderBook.commit([.between("", "red")], base: orderBook.head, origin: .writer)
+    var orderRunner = AgentToolRunner(book: orderBook, selection: NSRange(location: 0, length: 3))
+    let orderResult = try decodeJSON(
+      orderRunner.execute(
+        name: "propose_edits",
+        argumentsJSON: """
+          {"edits":[
+            {"old_text":"","insert_at":"before_selection","new_text":"A"},
+            {"old_text":"","insert_at":"before_selection","new_text":"B"}
+          ]}
+          """))
+    #expect(orderResult["status"] == .string("staged"))
+    let orderProposal = try #require(orderRunner.stagedProposal)
+    try orderBook.commit(orderProposal.edits, base: orderProposal.base, origin: .assistant)
+    #expect(orderBook.text == "ABred")
+  }
+
+  @Test func testSelectionTargetRejectsInvalidOrConflictingSelectors() throws {
+    var book = Notebook()
+    try book.commit([.between("", "red tan")], base: book.head, origin: .writer)
+    let selection = NSRange(location: 0, length: 3)
+    let deletion = #"{"target":"selection","old_text":"red","new_text":""}"#
+    let cases: [(NSRange?, String)] = [
+      (nil, deletion),
+      (NSRange(location: 1, length: 0), deletion),
+      (selection, #"{"target":"selection","old_text":"re","new_text":"x"}"#),
+      (selection, #"{"target":"selection","old_text":"tan","new_text":"x"}"#),
+      (selection, #"{"target":"selection","old_text":"red","new_text":"x","occurrence":1}"#),
+      (selection, #"{"target":"selection","old_text":"red","new_text":"x","insert_at":"end"}"#),
+      (selection, #"{"target":"selection","old_text":"","new_text":"x","insert_at":"start"}"#),
+      (selection, #"{"target":"selection","old_text":"red","new_text":"red"}"#),
+      (selection, #"{"target":"unknown","old_text":"red","new_text":"x"}"#),
+    ]
+    for (range, spec) in cases {
+      var runner = AgentToolRunner(book: book, selection: range)
+      let result = try decodeJSON(
+        runner.execute(name: "propose_edits", argumentsJSON: #"{"edits":[\#(spec)]}"#))
+      #expect(result["error"] != nil, "Unexpected success for \(spec)")
+      #expect(runner.stagedProposal == nil)
+    }
+
+    var caret = AgentToolRunner(book: book, selection: NSRange(location: 1, length: 0))
+    let crossed = try decodeJSON(
+      caret.execute(
+        name: "propose_edits",
+        argumentsJSON: """
+          {"edits":[
+            {"old_text":"red","new_text":"blue"},
+            {"target":"selection","old_text":"blue","new_text":"green"}
+          ]}
+          """))
+    #expect(crossed["error"] != nil)
+    #expect(caret.stagedProposal == nil)
+
+    // Caret-relative after_selection insertion after a replacement spanning the caret still lands after it.
+    let caretInsert = try decodeJSON(
+      caret.execute(
+        name: "propose_edits",
+        argumentsJSON: """
+          {"edits":[
+            {"old_text":"red","new_text":"blue"},
+            {"old_text":"","new_text":"!","insert_at":"after_selection"}
+          ]}
+          """))
+    #expect(caretInsert["status"] == .string("staged"))
+    let caretProposal = try #require(caret.stagedProposal)
+    var caretApplied = book
+    try caretApplied.commit(caretProposal.edits, base: caretProposal.base, origin: .assistant)
+    #expect(caretApplied.text == "blue! tan")
+
+    // A misplaced top-level target must be rejected instead of silently ignored.
+    var misplacedRunner = AgentToolRunner(book: book, selection: selection)
+    let misplaced = try decodeJSON(
+      misplacedRunner.execute(
+        name: "propose_edits",
+        argumentsJSON: #"{"target":"selection","edits":[{"old_text":"tan","new_text":"blue"}]}"#))
+    if case .string(let message) = misplaced["error"] {
+      #expect(message.contains("edits[].target"))
+    } else {
+      Issue.record("Expected error for misplaced top-level target")
+    }
+    #expect(misplacedRunner.stagedProposal == nil)
+  }
+
+  @Test func testSelectionTargetPreservesRevisionAndAtomicity() throws {
+    var book = Notebook()
+    let root = book.head
+    try book.commit([.between("", "red red")], base: root, origin: .writer)
+    var runner = AgentToolRunner(book: book, selection: NSRange(location: 4, length: 3))
+    let deletion = #"{"target":"selection","old_text":"red","new_text":""}"#
+    let stale = try decodeJSON(
+      runner.execute(
+        name: "propose_edits",
+        argumentsJSON: #"{"base_revision_id":"\#(root.uuidString)","edits":[\#(deletion)]}"#))
+    #expect(stale["error"] != nil)
+    #expect(runner.stagedProposal == nil)
+
+    _ = runner.execute(name: "propose_edits", argumentsJSON: #"{"edits":[\#(deletion)]}"#)
+    let original = try #require(runner.stagedProposal)
+    #expect(original.edits == [Edit(offset: 4, removed: "red", inserted: "")])
+
+    // The second edit must fail even though "red" still exists elsewhere.
+    let failed = try decodeJSON(
+      runner.execute(
+        name: "propose_edits",
+        argumentsJSON: """
+          {"replace_existing":true,"edits":[
+            {"target":"selection","old_text":"red","new_text":"blue"},
+            \(deletion)
+          ]}
+          """))
+    if case .string(let message) = failed["error"] {
+      #expect(message.contains("index 1"))
+    } else {
+      Issue.record("Expected a selection mismatch on the second edit")
+    }
+    #expect(runner.stagedProposal?.base == original.base)
+    #expect(runner.stagedProposal?.edits == original.edits)
+    #expect(runner.book.text == "red red")
+  }
+
   @Test func testMultiEditSearchLineAccuracyAndRepeatedCharMemoryBound() throws {
     // Exact reproduction: multi-edit transaction shifts line numbers and replaces "cedar".
     var book = Notebook()

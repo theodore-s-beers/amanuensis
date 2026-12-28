@@ -267,6 +267,13 @@ struct AgentToolRunner: Sendable {
             "items": .object([
               "type": .string("object"),
               "properties": .object([
+                "target": .object([
+                  "type": .string("string"),
+                  "enum": .array([.string("selection")]),
+                  "description": .string(
+                    "Set to 'selection' to replace or delete the entire non-empty current selection directly (old_text must match its exact UTF-8 bytes after earlier edits; omit occurrence and insert_at). Omit for literal searches and insertions."
+                  ),
+                ]),
                 "old_text": .object([
                   "type": .string("string"),
                   "description": .string(
@@ -626,6 +633,11 @@ struct AgentToolRunner: Sendable {
     }
 
     struct Spec: Decodable {
+      enum Target: String, Decodable {
+        case selection
+      }
+
+      let target: Target?
       let old_text: String
       let new_text: String?
       let source: Source?
@@ -633,6 +645,7 @@ struct AgentToolRunner: Sendable {
       let insert_at: String?
     }
 
+    let target: JSONValue?
     let base_revision_id: String?
     let replace_existing: Bool?
     let edits: [Spec]
@@ -640,6 +653,10 @@ struct AgentToolRunner: Sendable {
 
   private mutating func handleProposeEdits(_ data: Data) throws -> JSONValue {
     let args = try decodeArgs(ProposeEditsArgs.self, from: data)
+    if let topLevelTarget = args.target, topLevelTarget != .null {
+      throw ToolArgumentError(
+        "Specify 'target' inside each item of 'edits' (edits[].target), not at the top level.")
+    }
     try checkExistingProposal(replaceExisting: args.replace_existing ?? false)
     try validateBaseRevision(args.base_revision_id)
     guard !args.edits.isEmpty else {
@@ -649,17 +666,36 @@ struct AgentToolRunner: Sendable {
     var working = book.text
     var selStart = selectionContext?.utf8Start
     var selEnd = selectionContext?.utf8End
+    var canTargetSelection =
+      if let selStart, let selEnd { selStart < selEnd } else { false }
     var resolvedEdits: [Edit] = []
     resolvedEdits.reserveCapacity(args.edits.count)
 
     for (index, spec) in args.edits.enumerated() {
       let insertedText = try resolveInsertedText(spec: spec, index: index)
+      guard !spec.old_text.utf8.elementsEqual(insertedText.utf8) else {
+        throw ToolArgumentError("Edit at index \(index) makes no change.")
+      }
 
       let edit: Edit
-      if spec.old_text.isEmpty {
-        guard !insertedText.isEmpty else {
-          throw ToolArgumentError("Edit at index \(index) makes no change.")
+      if spec.target == .selection {
+        guard spec.occurrence == nil, spec.insert_at == nil else {
+          throw ToolArgumentError(
+            "Edit at index \(index): target 'selection' cannot be combined with occurrence or insert_at."
+          )
         }
+        guard canTargetSelection, let selStart, let selEnd, selStart < selEnd else {
+          throw ToolArgumentError(
+            "Edit at index \(index): target 'selection' requires a non-empty current selection.")
+        }
+        let selected = working.utf8.dropFirst(selStart).prefix(selEnd - selStart)
+        guard selected.elementsEqual(spec.old_text.utf8) else {
+          throw ToolArgumentError(
+            "Edit at index \(index): old_text must match the entire current selection byte for byte."
+          )
+        }
+        edit = Edit(offset: selStart, removed: spec.old_text, inserted: insertedText)
+      } else if spec.old_text.isEmpty {
         let offset: Int
         switch spec.insert_at {
         case "start": offset = 0
@@ -687,13 +723,6 @@ struct AgentToolRunner: Sendable {
         }
         edit = Edit(offset: offset, removed: "", inserted: insertedText)
       } else {
-        guard
-          spec.old_text.utf8.count != insertedText.utf8.count
-            || !spec.old_text.utf8.elementsEqual(insertedText.utf8)
-        else {
-          throw ToolArgumentError("Edit at index \(index) makes no change.")
-        }
-
         let offsets = literalUTF8Offsets(of: spec.old_text, in: working)
         guard !offsets.isEmpty else {
           throw ToolArgumentError(
@@ -733,8 +762,17 @@ struct AgentToolRunner: Sendable {
         let nextEnd = adjustOffset(
           currentEnd, editStart: editStart, editOldEnd: editOldEnd,
           interiorTarget: editNewEnd, delta: delta)
-        selStart = nextStart
-        selEnd = max(nextStart, nextEnd)
+        if currentStart < currentEnd && edit.removed.isEmpty && editStart == currentStart {
+          // Keep a leading insertion outside the selected span.
+          selStart = editNewEnd
+          selEnd = max(editNewEnd, nextEnd)
+        } else {
+          selStart = nextStart
+          selEnd = max(nextStart, nextEnd)
+        }
+        if let updatedStart = selStart, let updatedEnd = selEnd, updatedStart >= updatedEnd {
+          canTargetSelection = false
+        }
       }
     }
 
