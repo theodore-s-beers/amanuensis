@@ -152,6 +152,43 @@ struct AgentToolRunner: Sendable {
         ]),
       ])),
     ToolDefinition(
+      name: "search_document",
+      description:
+        "Search the current document for a literal substring (no regular expressions). Returns matching line numbers, UTF-8 byte offsets, exact matched text, edit_occurrence (the 1-based occurrence index to pass to propose_edits with old_text = matched_text), and bounded surrounding context. Occurrence indices refer to the document before any edits; when replacing multiple independent matches in one proposal, apply them in descending utf8_start order.",
+      parameters: .object([
+        "type": .string("object"),
+        "properties": .object([
+          "query": .object([
+            "type": .string("string"),
+            "description": .string("Literal substring to search for in the current document."),
+          ]),
+          "case_sensitive": .object([
+            "type": .string("boolean"),
+            "description": .string("Whether matching is case-sensitive (default false)."),
+          ]),
+          "whole_word": .object([
+            "type": .string("boolean"),
+            "description": .string(
+              "Require non-word boundaries before and after the match (default false)."),
+          ]),
+          "context_lines": .object([
+            "type": .string("integer"),
+            "description": .string(
+              "Number of surrounding lines to include before and after each match (0-5, default 0)."
+            ),
+          ]),
+          "limit": .object([
+            "type": .string("integer"),
+            "description": .string("Maximum matches to return per page (1-50, default 20)."),
+          ]),
+          "offset": .object([
+            "type": .string("integer"),
+            "description": .string("Number of matches to skip for pagination (default 0)."),
+          ]),
+        ]),
+        "required": .array([.string("query")]),
+      ])),
+    ToolDefinition(
       name: "list_revisions",
       description:
         "List revision history metadata newest-first, including timestamps, origins, branch info, and change snippets.",
@@ -396,6 +433,8 @@ struct AgentToolRunner: Sendable {
       switch name {
       case "get_document":
         payload = try handleGetDocument(data)
+      case "search_document":
+        payload = try handleSearchDocument(data)
       case "list_revisions":
         payload = try handleListRevisions(data)
       case "get_revision":
@@ -442,6 +481,69 @@ struct AgentToolRunner: Sendable {
       "line_count": .int(sliced.totalLines),
       "revision_count": .int(book.revisions.count),
       "sliced": .bool(sliced.sliced),
+    ])
+  }
+
+  // swift-format-ignore: AlwaysUseLowerCamelCase
+  private struct SearchDocumentArgs: Decodable {
+    let query: String
+    let case_sensitive: Bool?
+    let whole_word: Bool?
+    let context_lines: Int?
+    let limit: Int?
+    let offset: Int?
+  }
+
+  private func handleSearchDocument(_ data: Data) throws -> JSONValue {
+    let args = try decodeArgs(SearchDocumentArgs.self, from: data)
+    guard !args.query.isEmpty else {
+      throw ToolArgumentError("query must not be empty.")
+    }
+    let caseSensitive = args.case_sensitive ?? false
+    let wholeWord = args.whole_word ?? false
+    let contextLines = min(5, max(0, args.context_lines ?? 0))
+    let limit = min(50, max(1, args.limit ?? 20))
+    let offset = args.offset ?? 0
+    guard offset >= 0 else {
+      throw ToolArgumentError("offset must not be negative.")
+    }
+
+    let result = HistorySearch.searchDocument(
+      query: args.query,
+      in: book.text,
+      caseSensitive: caseSensitive,
+      wholeWord: wholeWord,
+      contextLines: contextLines,
+      limit: limit,
+      offset: offset)
+
+    let items: [JSONValue] = result.matches.map { match in
+      .object([
+        "matched_text": .string(match.matchedText),
+        "utf8_start": .int(match.utf8Start),
+        "utf8_end": .int(match.utf8End),
+        "start_line": .int(match.startLine),
+        "end_line": .int(match.endLine),
+        "context_start_line": .int(match.contextStartLine),
+        "context_end_line": .int(match.contextEndLine),
+        "edit_occurrence": .int(match.editOccurrence),
+        "edit_occurrence_count": .int(match.editOccurrenceCount),
+        "text": .string(match.text),
+        "text_truncated": .bool(match.textTruncated),
+      ])
+    }
+
+    return .object([
+      "revision_id": .string(book.head.uuidString),
+      "query": .string(args.query),
+      "case_sensitive": .bool(caseSensitive),
+      "whole_word": .bool(wholeWord),
+      "context_lines": .int(contextLines),
+      "total_matches": .int(result.totalCount),
+      "offset": .int(offset),
+      "match_count": .int(items.count),
+      "has_more": .bool(result.hasMore),
+      "matches": .array(items),
     ])
   }
 
@@ -723,7 +825,7 @@ struct AgentToolRunner: Sendable {
         }
         edit = Edit(offset: offset, removed: "", inserted: insertedText)
       } else {
-        let offsets = literalUTF8Offsets(of: spec.old_text, in: working)
+        let offsets = HistorySearch.literalUTF8Offsets(of: spec.old_text, in: working)
         guard !offsets.isEmpty else {
           throw ToolArgumentError(
             "Edit at index \(index): old_text was not found in the current document.")
@@ -1010,24 +1112,6 @@ struct AgentToolRunner: Sendable {
       )
     }
     return lines[(start - 1)..<end].joined(separator: "\n")
-  }
-
-  private func literalUTF8Offsets(of needle: String, in haystack: String) -> [Int] {
-    let hay = Array(haystack.utf8)
-    let ndl = Array(needle.utf8)
-    guard !ndl.isEmpty, ndl.count <= hay.count else { return [] }
-    func isBoundary(_ i: Int) -> Bool { i == hay.count || (hay[i] & 0xC0) != 0x80 }
-
-    var offsets: [Int] = []
-    var i = 0
-    let limit = hay.count - ndl.count
-    while i <= limit {
-      if isBoundary(i), isBoundary(i + ndl.count), hay[i..<(i + ndl.count)].elementsEqual(ndl) {
-        offsets.append(i)
-      }
-      i += 1
-    }
-    return offsets
   }
 
   private func adjustOffset(

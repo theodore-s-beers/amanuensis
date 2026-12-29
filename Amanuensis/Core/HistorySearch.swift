@@ -22,6 +22,26 @@ enum HistorySearch {
     let truncated: Bool
   }
 
+  struct DocumentMatch: Sendable, Equatable {
+    let matchedText: String
+    let utf8Start: Int
+    let utf8End: Int
+    let startLine: Int
+    let endLine: Int
+    let contextStartLine: Int
+    let contextEndLine: Int
+    let editOccurrence: Int
+    let editOccurrenceCount: Int
+    let text: String
+    let textTruncated: Bool
+  }
+
+  struct DocumentSearchResult: Sendable, Equatable {
+    let matches: [DocumentMatch]
+    let totalCount: Int
+    let hasMore: Bool
+  }
+
   private static let maxRetainedMatches = 1_000
   private static let maxRetainedBytes = 8 * 1024 * 1024
 
@@ -59,6 +79,235 @@ enum HistorySearch {
     return text.utf8
       .split(separator: 0x0A, omittingEmptySubsequences: false)
       .map { String(decoding: $0, as: UTF8.self) }
+  }
+
+  private static let snippetTruncationThresholdBytes = 600
+  private static let truncatedSnippetMarginBytes = 200
+
+  static func literalUTF8Offsets(of needle: String, in haystack: String) -> [Int] {
+    literalUTF8Offsets(of: Array(needle.utf8), in: Array(haystack.utf8))
+  }
+
+  static func literalUTF8Offsets(of needle: [UInt8], in haystack: [UInt8]) -> [Int] {
+    guard !needle.isEmpty, needle.count <= haystack.count else { return [] }
+    func isBoundary(_ i: Int) -> Bool { i == haystack.count || (haystack[i] & 0xC0) != 0x80 }
+
+    var offsets: [Int] = []
+    var i = 0
+    let limit = haystack.count - needle.count
+    while i <= limit {
+      if isBoundary(i), isBoundary(i + needle.count),
+        haystack[i..<(i + needle.count)].elementsEqual(needle)
+      {
+        offsets.append(i)
+      }
+      i += 1
+    }
+    return offsets
+  }
+
+  static func searchDocument(
+    query: String,
+    in text: String,
+    caseSensitive: Bool = false,
+    wholeWord: Bool = false,
+    contextLines: Int = 0,
+    limit: Int = 20,
+    offset: Int = 0
+  ) -> DocumentSearchResult {
+    guard !query.isEmpty, !text.isEmpty, limit > 0, offset >= 0 else {
+      return DocumentSearchResult(matches: [], totalCount: 0, hasMore: false)
+    }
+
+    let clampedContext = max(0, contextLines)
+    let bytes = Array(text.utf8)
+    let needle = Array(query.utf8)
+    let allRanges: [Range<Int>]
+
+    func isWordScalar(_ scalar: Unicode.Scalar) -> Bool {
+      if scalar == "_" || scalar.properties.isAlphabetic { return true }
+      switch scalar.properties.generalCategory {
+      case .decimalNumber, .nonspacingMark, .spacingMark:
+        return true
+      default:
+        return false
+      }
+    }
+
+    func passesWholeWord(utf8Start: Int, utf8End: Int) -> Bool {
+      guard wholeWord else { return true }
+      let lowerIdx = text.utf8.index(text.utf8.startIndex, offsetBy: utf8Start)
+      let upperIdx = text.utf8.index(text.utf8.startIndex, offsetBy: utf8End)
+      guard
+        let lowerScalar = lowerIdx.samePosition(in: text.unicodeScalars),
+        let upperScalar = upperIdx.samePosition(in: text.unicodeScalars)
+      else {
+        return false
+      }
+      if lowerScalar > text.unicodeScalars.startIndex {
+        let prev = text.unicodeScalars[text.unicodeScalars.index(before: lowerScalar)]
+        if isWordScalar(prev) { return false }
+      }
+      if upperScalar < text.unicodeScalars.endIndex {
+        let next = text.unicodeScalars[upperScalar]
+        if isWordScalar(next) { return false }
+      }
+      return true
+    }
+
+    func isScalarBoundary(_ i: Int) -> Bool {
+      i == bytes.count || (bytes[i] & 0xC0) != 0x80
+    }
+
+    if caseSensitive {
+      var ranges: [Range<Int>] = []
+      let n = needle.count
+      if n <= bytes.count {
+        let first = needle[0]
+        let limitIndex = bytes.count - n
+        var i = 0
+        while i <= limitIndex {
+          if bytes[i] == first && isScalarBoundary(i) && isScalarBoundary(i + n) {
+            var matched = true
+            var k = 1
+            while k < n {
+              if bytes[i + k] != needle[k] {
+                matched = false
+                break
+              }
+              k += 1
+            }
+            if matched && passesWholeWord(utf8Start: i, utf8End: i + n) {
+              ranges.append(i..<(i + n))
+              i += n
+              continue
+            }
+          }
+          i += 1
+        }
+      }
+      allRanges = ranges
+    } else {
+      var ranges: [Range<Int>] = []
+      var cursor = text.startIndex
+      while cursor < text.endIndex,
+        let range = text.range(
+          of: query, options: [.caseInsensitive], range: cursor..<text.endIndex)
+      {
+        guard range.lowerBound < range.upperBound else {
+          cursor = text.index(after: cursor)
+          continue
+        }
+        if let lowerUTF8 = range.lowerBound.samePosition(in: text.utf8),
+          let upperUTF8 = range.upperBound.samePosition(in: text.utf8)
+        {
+          let start = text.utf8.distance(from: text.utf8.startIndex, to: lowerUTF8)
+          let end = text.utf8.distance(from: text.utf8.startIndex, to: upperUTF8)
+          if passesWholeWord(utf8Start: start, utf8End: end) {
+            ranges.append(start..<end)
+            cursor = range.upperBound
+            continue
+          }
+        }
+        cursor = text.index(after: range.lowerBound)
+      }
+      allRanges = ranges
+    }
+
+    let totalCount = allRanges.count
+    guard offset < totalCount else {
+      return DocumentSearchResult(matches: [], totalCount: totalCount, hasMore: false)
+    }
+
+    var lineStarts: [Int] = [0]
+    for (idx, byte) in bytes.enumerated() where byte == 0x0A {
+      lineStarts.append(idx + 1)
+    }
+    let lineCount = lineStarts.count
+
+    func lineNumber(forUTF8Offset offset: Int) -> Int {
+      var lo = 0
+      var hi = lineStarts.count - 1
+      while lo < hi {
+        let mid = (lo + hi + 1) / 2
+        if lineStarts[mid] <= offset {
+          lo = mid
+        } else {
+          hi = mid - 1
+        }
+      }
+      return lo + 1
+    }
+
+    func boundedSnippet(
+      sliceStart: Int, sliceEnd: Int, matchRange: Range<Int>
+    ) -> (text: String, truncated: Bool) {
+      let fullLength = sliceEnd - sliceStart
+      guard fullLength > Self.snippetTruncationThresholdBytes else {
+        return (String(decoding: bytes[sliceStart..<sliceEnd], as: UTF8.self), false)
+      }
+      var windowStart = max(sliceStart, matchRange.lowerBound - Self.truncatedSnippetMarginBytes)
+      while windowStart < matchRange.lowerBound && !isScalarBoundary(windowStart) {
+        windowStart += 1
+      }
+      var windowEnd = min(sliceEnd, matchRange.upperBound + Self.truncatedSnippetMarginBytes)
+      while windowEnd > matchRange.upperBound && !isScalarBoundary(windowEnd) {
+        windowEnd -= 1
+      }
+      let clippedStart = windowStart > sliceStart
+      let clippedEnd = windowEnd < sliceEnd
+      var snippet = String(decoding: bytes[windowStart..<windowEnd], as: UTF8.self)
+      if clippedStart { snippet = "…" + snippet }
+      if clippedEnd { snippet += "…" }
+      return (snippet, clippedStart || clippedEnd)
+    }
+
+    let pageEnd = min(totalCount, offset + limit)
+    let page = allRanges[offset..<pageEnd]
+    var matches: [DocumentMatch] = []
+    matches.reserveCapacity(page.count)
+    var exactOffsetsCache: [[UInt8]: [Int]] = [:]
+
+    for range in page {
+      let matchedBytes = Array(bytes[range])
+      let exactOffsets: [Int]
+      if let cached = exactOffsetsCache[matchedBytes] {
+        exactOffsets = cached
+      } else {
+        let computed = literalUTF8Offsets(of: matchedBytes, in: bytes)
+        exactOffsetsCache[matchedBytes] = computed
+        exactOffsets = computed
+      }
+      let editOccurrence = (exactOffsets.firstIndex(of: range.lowerBound) ?? 0) + 1
+
+      let startLine = lineNumber(forUTF8Offset: range.lowerBound)
+      let endLine = lineNumber(forUTF8Offset: max(range.lowerBound, range.upperBound - 1))
+      let ctxStart = max(1, startLine - clampedContext)
+      let ctxEnd = min(lineCount, endLine + clampedContext)
+      let sliceStart = lineStarts[ctxStart - 1]
+      let sliceEnd = ctxEnd < lineCount ? lineStarts[ctxEnd] - 1 : bytes.count
+      let snippet = boundedSnippet(
+        sliceStart: sliceStart, sliceEnd: sliceEnd, matchRange: range)
+
+      matches.append(
+        DocumentMatch(
+          matchedText: String(decoding: matchedBytes, as: UTF8.self),
+          utf8Start: range.lowerBound,
+          utf8End: range.upperBound,
+          startLine: startLine,
+          endLine: endLine,
+          contextStartLine: ctxStart,
+          contextEndLine: ctxEnd,
+          editOccurrence: editOccurrence,
+          editOccurrenceCount: exactOffsets.count,
+          text: snippet.text,
+          textTruncated: snippet.truncated))
+    }
+
+    return DocumentSearchResult(
+      matches: matches,
+      totalCount: totalCount,
+      hasMore: pageEnd < totalCount)
   }
 
   static func currentBranchIDs(in book: Notebook) -> Set<UUID> {

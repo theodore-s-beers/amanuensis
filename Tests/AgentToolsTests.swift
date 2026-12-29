@@ -2045,4 +2045,209 @@ struct AgentToolsTests {
       #expect(nilSelRunner.stagedProposal == nil)
     }
   }
+
+  @Test func testSearchDocumentLiteralWholeWordUnicodeContextAndPagination() throws {
+    var book = Notebook()
+    try book.commit(
+      [.between("", "Old deleted cedar line")],
+      base: book.head, origin: .writer)
+    let currentText =
+      "Start of art (note).\n"
+      + "The art of 👩🏽‍💻 writing.\n"
+      + "Partial ART and xa a a.\n"
+      + "Cafe vs cafe\u{301} vs CAFÉ.\r\n"
+      + "Final art."
+    try book.commit([.between(book.text, currentText)], base: book.head, origin: .writer)
+
+    var runner = AgentToolRunner(book: book, selection: nil)
+
+    // Does not return deleted historical text.
+    let deletedHit = try decodeJSON(
+      runner.execute(name: "search_document", argumentsJSON: #"{"query":"cedar"}"#))
+    #expect(deletedHit["total_matches"] == .int(0))
+    #expect(deletedHit["match_count"] == .int(0))
+    #expect(deletedHit["has_more"] == .bool(false))
+
+    // Regex metacharacters are treated strictly literally.
+    let literalMeta = try decodeJSON(
+      runner.execute(name: "search_document", argumentsJSON: #"{"query":"(note)."}"#))
+    #expect(literalMeta["total_matches"] == .int(1))
+    if case .array(let matches) = literalMeta["matches"],
+      case .object(let first) = matches.first
+    {
+      #expect(first["matched_text"] == .string("(note)."))
+      #expect(first["start_line"] == .int(1))
+      #expect(first["end_line"] == .int(1))
+    } else {
+      Issue.record("Expected 1 literal match for '(note).'")
+    }
+
+    // Whole-word case-insensitive search skips "Start" and "Partial", matches "art" / "ART" / "art.".
+    let wholeWord = try decodeJSON(
+      runner.execute(
+        name: "search_document",
+        argumentsJSON: #"{"query":"art","whole_word":true,"context_lines":1,"limit":2,"offset":1}"#
+      ))
+    #expect(wholeWord["total_matches"] == .int(4))
+    #expect(wholeWord["match_count"] == .int(2))
+    #expect(wholeWord["has_more"] == .bool(true))
+    if case .array(let matches) = wholeWord["matches"], matches.count == 2,
+      case .object(let m1) = matches[0],
+      case .object(let m2) = matches[1]
+    {
+      #expect(m1["matched_text"] == .string("art"))
+      #expect(m1["start_line"] == .int(2))
+      #expect(m1["context_start_line"] == .int(1))
+      #expect(m1["context_end_line"] == .int(3))
+      #expect(m2["matched_text"] == .string("ART"))
+      #expect(m2["start_line"] == .int(3))
+    } else {
+      Issue.record("Expected 2 paginated whole-word matches")
+    }
+
+    // Whole-word advances past failed overlapping candidate ("xa a a" still matches trailing "a a").
+    let overlapWholeWord = try decodeJSON(
+      runner.execute(
+        name: "search_document",
+        argumentsJSON: #"{"query":"a a","whole_word":true}"#))
+    #expect(overlapWholeWord["total_matches"] == .int(1))
+    if case .array(let matches) = overlapWholeWord["matches"],
+      case .object(let first) = matches.first
+    {
+      #expect(first["matched_text"] == .string("a a"))
+      #expect(first["start_line"] == .int(3))
+    } else {
+      Issue.record("Expected trailing whole-word match for 'a a'")
+    }
+
+    // Combining accent is part of the word: whole_word "cafe" matches "Cafe" only, not "cafe\u{301}".
+    let accentBoundary = try decodeJSON(
+      runner.execute(
+        name: "search_document",
+        argumentsJSON: #"{"query":"cafe","whole_word":true}"#))
+    #expect(accentBoundary["total_matches"] == .int(1))
+    if case .array(let matches) = accentBoundary["matches"],
+      case .object(let first) = matches.first
+    {
+      #expect(first["matched_text"] == .string("Cafe"))
+      #expect(first["start_line"] == .int(4))
+    } else {
+      Issue.record("Expected whole-word 'cafe' to match only 'Cafe'")
+    }
+
+    // Case-insensitive Unicode matches both NFD "cafe\u{301}" and NFC "CAFÉ", preserving exact bytes.
+    let unicodeCI = try decodeJSON(
+      runner.execute(
+        name: "search_document",
+        argumentsJSON: #"{"query":"café"}"#))
+    #expect(unicodeCI["total_matches"] == .int(2))
+    if case .array(let matches) = unicodeCI["matches"], matches.count == 2,
+      case .object(let first) = matches[0],
+      case .object(let second) = matches[1]
+    {
+      #expect(first["matched_text"] == .string("cafe\u{301}"))
+      #expect(second["matched_text"] == .string("CAFÉ"))
+    } else {
+      Issue.record("Expected 2 case-insensitive Unicode matches")
+    }
+
+    // Case-sensitive exact UTF-8 bytes distinguish NFD from NFC.
+    let exactCS = try decodeJSON(
+      runner.execute(
+        name: "search_document",
+        argumentsJSON: #"{"query":"CAFÉ","case_sensitive":true}"#))
+    #expect(exactCS["total_matches"] == .int(1))
+
+    // Multi-line literal match reports start_line and end_line across the newline.
+    let multiline = try decodeJSON(
+      runner.execute(
+        name: "search_document",
+        argumentsJSON: #"{"query":"writing.\nPartial"}"#))
+    #expect(multiline["total_matches"] == .int(1))
+    if case .array(let matches) = multiline["matches"],
+      case .object(let first) = matches.first
+    {
+      #expect(first["start_line"] == .int(2))
+      #expect(first["end_line"] == .int(3))
+    } else {
+      Issue.record("Expected multi-line match")
+    }
+
+    // Validation errors for empty query and negative offset.
+    let emptyQuery = try decodeJSON(
+      runner.execute(name: "search_document", argumentsJSON: #"{"query":""}"#))
+    #expect(emptyQuery["error"] != nil)
+    let negOffset = try decodeJSON(
+      runner.execute(name: "search_document", argumentsJSON: #"{"query":"art","offset":-1}"#))
+    #expect(negOffset["error"] != nil)
+
+    // Progress display formatting matches search_history style.
+    #expect(
+      AssistantClient.Progress.runningTool(name: "search_document", detail: "art").displayText
+        == "Searching document for “art”…")
+    #expect(
+      AssistantClient.Progress.runningTool(name: "search_document", detail: nil).displayText
+        == "Searching document…")
+
+    // edit_occurrence agrees with propose_edits even with overlapping matches ("banana ana").
+    var overlapBook = Notebook()
+    try overlapBook.commit([.between("", "banana ana")], base: overlapBook.head, origin: .writer)
+    var overlapRunner = AgentToolRunner(book: overlapBook, selection: nil)
+    let overlapSearch = try decodeJSON(
+      overlapRunner.execute(name: "search_document", argumentsJSON: #"{"query":"ana"}"#))
+    #expect(overlapSearch["total_matches"] == .int(2))
+    if case .array(let matches) = overlapSearch["matches"], matches.count == 2,
+      case .object(let first) = matches[0],
+      case .object(let second) = matches[1],
+      case .int(let occ2) = second["edit_occurrence"]
+    {
+      #expect(first["utf8_start"] == .int(1))
+      #expect(first["edit_occurrence"] == .int(1))
+      #expect(first["edit_occurrence_count"] == .int(3))
+      #expect(second["utf8_start"] == .int(7))
+      #expect(occ2 == 3)
+      #expect(second["edit_occurrence_count"] == .int(3))
+
+      let editResp = try decodeJSON(
+        overlapRunner.execute(
+          name: "propose_edits",
+          argumentsJSON: #"{"edits":[{"old_text":"ana","new_text":"X","occurrence":\#(occ2)}]}"#))
+      #expect(editResp["status"] == .string("staged"))
+      let prop = try #require(overlapRunner.stagedProposal)
+      try overlapBook.commit(prop.edits, base: prop.base, origin: .assistant)
+      #expect(overlapBook.text == "banana X")
+    } else {
+      Issue.record("Expected 2 matches for 'ana' in 'banana ana'")
+    }
+
+    // Huge single-line paragraph bounds per-match snippet size instead of repeating the full line.
+    var longBook = Notebook()
+    let segment = String(repeating: "word ", count: 200) + "needle "
+    let hugeLine = String(repeating: segment, count: 22)
+    try longBook.commit([.between("", hugeLine)], base: longBook.head, origin: .writer)
+    var longRunner = AgentToolRunner(book: longBook, selection: nil)
+    let rawLongOutput = longRunner.execute(
+      name: "search_document", argumentsJSON: #"{"query":"needle"}"#)
+    #expect(rawLongOutput.utf8.count < 20_000)
+    let longJSON = try decodeJSON(rawLongOutput)
+    #expect(longJSON["total_matches"] == .int(22))
+    if case .array(let matches) = longJSON["matches"],
+      case .object(let first) = matches.first,
+      case .string(let snippet) = first["text"]
+    {
+      #expect(first["matched_text"] == .string("needle"))
+      #expect(first["text_truncated"] == .bool(true))
+      #expect(snippet.contains("needle"))
+      #expect(snippet.utf8.count <= 600)
+    } else {
+      Issue.record("Expected bounded snippet for huge paragraph")
+    }
+
+    // Case-insensitive search behaves identically whether or not unrelated non-ASCII text exists.
+    let asciiCRLF = HistorySearch.searchDocument(
+      query: "\nnext", in: "first\r\nNext", caseSensitive: false)
+    let unicodeCRLF = HistorySearch.searchDocument(
+      query: "\nnext", in: "first\r\nNext é", caseSensitive: false)
+    #expect(asciiCRLF.totalCount == unicodeCRLF.totalCount)
+  }
 }
