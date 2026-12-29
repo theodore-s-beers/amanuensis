@@ -223,10 +223,10 @@ struct Workspace: View {
         ToolbarItem(placement: .topBarLeading) {
           Button {
             guard editor.commitCompositionIfNeeded() else { return }
+            dismissFocus()
             documents = true
           } label: {
-            Image(systemName: "folder")
-              .accessibilityLabel("Documents")
+            Label("Documents", systemImage: "folder")
           }
           .tint(Theme.navBarTint)
         }
@@ -236,10 +236,10 @@ struct Workspace: View {
         ToolbarItem(placement: .topBarLeading) {
           Button {
             guard editor.commitCompositionIfNeeded() else { return }
+            dismissFocus()
             store.createNewDocument()
           } label: {
-            Image(systemName: "plus")
-              .accessibilityLabel("New document")
+            Label("New document", systemImage: "plus")
           }
           .tint(Theme.navBarTint)
           .disabled(store.isActiveDocumentPristineBlank && !editor.hasMarkedText)
@@ -411,6 +411,7 @@ struct Workspace: View {
       .disabled(sending || store.book.messages.isEmpty)
       Button("Move to Trash", systemImage: "trash", role: .destructive) {
         guard editor.commitCompositionIfNeeded(), let id = store.activeDocumentID else { return }
+        dismissFocus()
         trashingTarget = DocumentActionTarget(id: id, title: store.activeDocumentDisplayTitle)
       }
     } label: {
@@ -420,10 +421,16 @@ struct Workspace: View {
 
   private var doneKeyboardButton: some View {
     Button("Done") {
-      editor.documentFocused = false
-      assistantFocused = false
+      dismissFocus()
     }
     .fontWeight(.semibold)
+  }
+
+  private func dismissFocus() {
+    editor.documentFocused = false
+    assistantFocused = false
+    UIApplication.shared.sendAction(
+      #selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
   }
 
   private func show(_ next: Page) {
@@ -439,8 +446,7 @@ struct Workspace: View {
       }
       return
     }
-    editor.documentFocused = false
-    assistantFocused = false
+    dismissFocus()
     withAnimation(reduceMotion ? nil : .spring(duration: 0.36, bounce: 0.06)) {
       page = next
       dragOffsetX = 0

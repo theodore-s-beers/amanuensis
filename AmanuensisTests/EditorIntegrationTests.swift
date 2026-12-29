@@ -998,6 +998,76 @@ final class EditorIntegrationTests: XCTestCase {
     XCTAssertTrue(readTrashed.contains("\"error\""))
     XCTAssertFalse(readTrashed.contains("Secret lantern"))
   }
+
+  func testSwitchingDocumentsFromAssistantFocusClearsFocusInSplitView() throws {
+    let store = fixture.store
+    let doc1ID = try XCTUnwrap(store.activeDocumentID)
+    fixture.commitText("First document body")
+
+    XCTAssertTrue(store.createNewDocument())
+    let doc2ID = try XCTUnwrap(store.activeDocumentID)
+    fixture.commitText("Second document body")
+    fixture.settle()
+
+    // Focus the assistant input composer and enter a short draft so UIKit has an active first
+    // responder in the assistant pane.
+    let assistantInput = try XCTUnwrap(fixture.findAssistantInputView())
+    assistantInput.becomeFirstResponder()
+    XCTAssertTrue(
+      fixture.waitUntil(timeout: 2.0) { assistantInput.isFirstResponder },
+      "Assistant input failed to become first responder")
+    (assistantInput as? UITextInput)?.insertText("Draft question")
+    fixture.settle(ticks: 3)
+
+    // Tap the real Documents toolbar button and wait for sheet presentation to finish.
+    XCTAssertTrue(
+      fixture.tapToolbarButton(labeled: "Documents"),
+      "Could not trigger Documents toolbar button")
+    XCTAssertTrue(
+      fixture.waitUntil(timeout: 2.0) {
+        guard let presented = self.fixture.hostController.presentedViewController else {
+          return false
+        }
+        return presented.transitionCoordinator == nil
+      },
+      "Documents sheet failed to finish presenting")
+
+    // Switch back to doc1 while the sheet is presented, then dismiss with animation.
+    XCTAssertTrue(store.openDocument(doc1ID))
+    fixture.hostController.dismiss(animated: true)
+    XCTAssertTrue(
+      fixture.waitUntil(timeout: 3.0) { self.fixture.hostController.presentedViewController == nil },
+      "Documents sheet failed to dismiss")
+    fixture.settle(ticks: 10)
+
+    // UIKit must not restore assistant focus after switching documents and dismissing the sheet,
+    // while doc2's unsent draft stays preserved.
+    XCTAssertEqual(store.activeDocumentID, doc1ID)
+    XCTAssertEqual(store.unsentAssistantDraft(for: doc2ID), "Draft question")
+    XCTAssertFalse(assistantInput.isFirstResponder)
+    XCTAssertFalse(fixture.textView.isFirstResponder)
+    XCTAssertFalse(fixture.controller.documentFocused)
+    XCTAssertFalse(fixture.hasToolbarButton(labeled: "Done"))
+
+    // Also verify tapping the New document (+) button while assistant is focused clears focus.
+    let assistantInputAfter = try XCTUnwrap(fixture.findAssistantInputView())
+    assistantInputAfter.becomeFirstResponder()
+    XCTAssertTrue(
+      fixture.waitUntil(timeout: 2.0) { assistantInputAfter.isFirstResponder },
+      "Assistant input failed to refocus before creating new document")
+
+    XCTAssertTrue(
+      fixture.tapToolbarButton(labeled: "New document"),
+      "Could not trigger New document toolbar button")
+    fixture.settle(ticks: 10)
+
+    XCTAssertNotEqual(store.activeDocumentID, doc1ID)
+    XCTAssertNotEqual(store.activeDocumentID, doc2ID)
+    XCTAssertFalse(assistantInputAfter.isFirstResponder)
+    XCTAssertFalse(fixture.textView.isFirstResponder)
+    XCTAssertFalse(fixture.controller.documentFocused)
+    XCTAssertFalse(fixture.hasToolbarButton(labeled: "Done"))
+  }
 }
 
 // MARK: - Reusable Test Fixture
@@ -1220,6 +1290,41 @@ private final class EditorFixture {
         return true
       }
       return false
+    }
+  }
+
+  func hasToolbarButton(labeled label: String) -> Bool {
+    findBarButtonItem(labeled: label) != nil
+  }
+
+  @discardableResult
+  func tapToolbarButton(labeled label: String) -> Bool {
+    guard let item = findBarButtonItem(labeled: label) else { return false }
+    if let primaryAction = item.primaryAction {
+      let proxy = UIButton(primaryAction: primaryAction)
+      proxy.sendActions(for: .primaryActionTriggered)
+      return true
+    }
+    if let action = item.action {
+      return UIApplication.shared.sendAction(action, to: item.target, from: item, for: nil)
+    }
+    return false
+  }
+
+  private func findBarButtonItem(labeled label: String) -> UIBarButtonItem? {
+    guard
+      let navBar = Self.findView(in: hostController.view, matching: { $0 is UINavigationBar })
+        as? UINavigationBar,
+      let navItem = navBar.topItem
+    else {
+      return nil
+    }
+    let items =
+      (navItem.leftBarButtonItems ?? [])
+      + (navItem.rightBarButtonItems ?? [])
+      + (navItem.leadingItemGroups + navItem.trailingItemGroups).flatMap(\.barButtonItems)
+    return items.first {
+      $0.accessibilityLabel == label || $0.title == label || $0.primaryAction?.title == label
     }
   }
 
