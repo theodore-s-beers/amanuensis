@@ -2800,7 +2800,7 @@ struct AgentToolsTests {
       .id
     _ = try db.trashDocument(trashed)
 
-    // Verify dropping the partial index on an existing v4 DB is repaired on reopen, and that
+    // Verify dropping the composite index on an existing v4 DB is repaired on reopen, and that
     // SQLite uses idx_documents_library_order without a TEMP B-TREE sort.
     func explainPlan(_ sql: String) throws -> String {
       var rawDB: OpaquePointer?

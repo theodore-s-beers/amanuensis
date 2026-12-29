@@ -121,6 +121,8 @@ struct DocumentLibrary: Sendable {
   let forEachDocument: @Sendable (_ visit: (LibraryDocument) throws -> Void) async throws -> Void
   let loadDocument: @Sendable (UUID) async throws -> LibraryDocument?
 
+  /// Snapshots document order once via `loadDocumentIDs`, then loads each batch lazily from live
+  /// storage (skipping documents trashed before their batch loads).
   static func batched(
     currentDocumentID: UUID?,
     batchSize: Int = defaultSearchBatchSize,
