@@ -113,24 +113,74 @@ struct SelectionContext: Sendable, Equatable {
   }
 }
 
+struct DocumentLibrary: Sendable {
+  let currentDocumentID: UUID?
+  let listSummaries: @Sendable (_ limit: Int, _ offset: Int) async throws -> LibraryDocumentSummaryPage
+  let loadAllDocuments: @Sendable () async throws -> [LibraryDocument]
+  let loadDocument: @Sendable (UUID) async throws -> LibraryDocument?
+
+  static func inMemory(
+    currentDocumentID: UUID? = nil,
+    documents: [LibraryDocument]
+  ) -> DocumentLibrary {
+    let sorted = documents.sorted { lhs, rhs in
+      if lhs.updatedAt != rhs.updatedAt { return lhs.updatedAt > rhs.updatedAt }
+      if lhs.createdAt != rhs.createdAt { return lhs.createdAt > rhs.createdAt }
+      return lhs.id.uuidString < rhs.id.uuidString
+    }
+    let byID = Dictionary(uniqueKeysWithValues: sorted.map { ($0.id, $0) })
+    let summaries = sorted.map(LibraryDocumentSummary.init(document:))
+    return DocumentLibrary(
+      currentDocumentID: currentDocumentID,
+      listSummaries: { limit, offset in
+        let clampedLimit = max(0, limit)
+        let clampedOffset = max(0, offset)
+        guard clampedLimit > 0, clampedOffset < summaries.count else {
+          return LibraryDocumentSummaryPage(summaries: [], totalCount: summaries.count)
+        }
+        let end = min(summaries.count, clampedOffset + clampedLimit)
+        return LibraryDocumentSummaryPage(
+          summaries: Array(summaries[clampedOffset..<end]),
+          totalCount: summaries.count)
+      },
+      loadAllDocuments: { sorted },
+      loadDocument: { id in byID[id] })
+  }
+}
+
 struct AgentToolRunner: Sendable {
   static let maxProposedTitleCharacters = 200
 
   let book: Notebook
   let selectionContext: SelectionContext?
   let titleContext: DocumentTitleContext
+  let library: DocumentLibrary?
   private(set) var stagedProposal: Proposal?
   private(set) var stagedRenameProposal: RenameProposal?
 
   private let branchIDs: Set<UUID>
   private let childCounts: [UUID: Int]
 
-  init(book: Notebook, selection: NSRange?, customTitle: String? = nil) {
+  init(
+    book: Notebook,
+    selection: NSRange?,
+    customTitle: String? = nil,
+    library: DocumentLibrary? = nil
+  ) {
     self.book = book
     self.selectionContext = SelectionContext(selection: selection, in: book.text)
     self.titleContext = DocumentTitleContext(customTitle: customTitle, documentText: book.text)
+    self.library = library
     self.branchIDs = HistorySearch.currentBranchIDs(in: book)
     self.childCounts = HistorySearch.childCounts(in: book)
+  }
+
+  var toolDefinitions: [ToolDefinition] {
+    Self.definitions(includeLibraryTools: library != nil)
+  }
+
+  static func definitions(includeLibraryTools: Bool) -> [ToolDefinition] {
+    includeLibraryTools ? definitions + libraryDefinitions : definitions
   }
 
   static let definitions: [ToolDefinition] = [
@@ -424,7 +474,93 @@ struct AgentToolRunner: Sendable {
       ])),
   ]
 
-  mutating func execute(name: String, argumentsJSON: String) -> String {
+  static let libraryDefinitions: [ToolDefinition] = [
+    ToolDefinition(
+      name: "list_documents",
+      description:
+        "List active (non-trashed) documents in the library, newest updated first, with IDs, titles, previews, sizes, timestamps, and an is_current flag. All other documents are read-only; proposals apply only to the current document.",
+      parameters: .object([
+        "type": .string("object"),
+        "properties": .object([
+          "limit": .object([
+            "type": .string("integer"),
+            "description": .string("Maximum documents to return (1-100, default 30)."),
+          ]),
+          "offset": .object([
+            "type": .string("integer"),
+            "description": .string("Number of documents to skip for pagination (default 0)."),
+          ]),
+        ]),
+      ])),
+    ToolDefinition(
+      name: "search_documents",
+      description:
+        "Search all active (non-trashed) documents in the library — including the current document (flagged with is_current: true) — for a literal substring (no regular expressions) across titles and body text. Returns matching documents newest updated first with bounded context snippets. Read-only; trashed documents are excluded.",
+      parameters: .object([
+        "type": .string("object"),
+        "properties": .object([
+          "query": .object([
+            "type": .string("string"),
+            "description": .string("Literal substring to search for across active documents."),
+          ]),
+          "case_sensitive": .object([
+            "type": .string("boolean"),
+            "description": .string("Whether matching is case-sensitive (default false)."),
+          ]),
+          "whole_word": .object([
+            "type": .string("boolean"),
+            "description": .string(
+              "Require non-word boundaries before and after the match (default false)."),
+          ]),
+          "context_lines": .object([
+            "type": .string("integer"),
+            "description": .string(
+              "Number of surrounding lines to include before and after each body match (0-5, default 0)."
+            ),
+          ]),
+          "limit": .object([
+            "type": .string("integer"),
+            "description": .string(
+              "Maximum matching documents to return per page (1-25, default 10)."),
+          ]),
+          "offset": .object([
+            "type": .string("integer"),
+            "description": .string(
+              "Number of matching documents to skip for pagination (default 0)."),
+          ]),
+          "matches_per_document": .object([
+            "type": .string("integer"),
+            "description": .string(
+              "Maximum body match snippets to include per matching document (1-5, default 3)."),
+          ]),
+        ]),
+        "required": .array([.string("query")]),
+      ])),
+    ToolDefinition(
+      name: "read_document",
+      description:
+        "Read the contents (or a 1-based line range) of an active (non-trashed) document in the library by document_id. Read-only; use start_line and end_line for large documents. Trashed documents cannot be read.",
+      parameters: .object([
+        "type": .string("object"),
+        "properties": .object([
+          "document_id": .object([
+            "type": .string("string"),
+            "description": .string("UUID of the active document to read."),
+          ]),
+          "start_line": .object([
+            "type": .string("integer"),
+            "description": .string("Optional 1-based starting line number (inclusive)."),
+          ]),
+          "end_line": .object([
+            "type": .string("integer"),
+            "description": .string("Optional 1-based ending line number (inclusive)."),
+          ]),
+        ]),
+        "required": .array([.string("document_id")]),
+      ])),
+  ]
+
+  mutating func execute(name: String, argumentsJSON: String) async -> String {
     do {
       let trimmed = argumentsJSON.trimmingCharacters(in: .whitespacesAndNewlines)
       let normalized = (trimmed.isEmpty || trimmed == "null") ? "{}" : trimmed
@@ -432,22 +568,39 @@ struct AgentToolRunner: Sendable {
       let payload: JSONValue
       switch name {
       case "get_document":
+        try rejectUnexpectedDocumentID(in: data, toolName: name, scope: .currentRead)
         payload = try handleGetDocument(data)
       case "search_document":
+        try rejectUnexpectedDocumentID(in: data, toolName: name, scope: .currentRead)
         payload = try handleSearchDocument(data)
+      case "list_documents":
+        try rejectUnexpectedDocumentID(in: data, toolName: name, scope: .libraryList)
+        payload = try await handleListDocuments(data)
+      case "search_documents":
+        try rejectUnexpectedDocumentID(in: data, toolName: name, scope: .librarySearch)
+        payload = try await handleSearchDocuments(data)
+      case "read_document":
+        payload = try await handleReadDocument(data)
       case "list_revisions":
+        try rejectUnexpectedDocumentID(in: data, toolName: name, scope: .currentRead)
         payload = try handleListRevisions(data)
       case "get_revision":
+        try rejectUnexpectedDocumentID(in: data, toolName: name, scope: .currentRead)
         payload = try handleGetRevision(data)
       case "diff_revisions":
+        try rejectUnexpectedDocumentID(in: data, toolName: name, scope: .currentRead)
         payload = try handleDiffRevisions(data)
       case "search_history":
+        try rejectUnexpectedDocumentID(in: data, toolName: name, scope: .currentRead)
         payload = try handleSearchHistory(data)
       case "propose_edits":
+        try rejectUnexpectedDocumentID(in: data, toolName: name, scope: .currentProposal)
         payload = try handleProposeEdits(data)
       case "propose_restore_revision":
+        try rejectUnexpectedDocumentID(in: data, toolName: name, scope: .currentProposal)
         payload = try handleProposeRestoreRevision(data)
       case "propose_rename":
+        try rejectUnexpectedDocumentID(in: data, toolName: name, scope: .currentProposal)
         payload = try handleProposeRename(data)
       default:
         payload = .object(["error": .string("Unknown tool '\(name)'.")])
@@ -544,6 +697,229 @@ struct AgentToolRunner: Sendable {
       "match_count": .int(items.count),
       "has_more": .bool(result.hasMore),
       "matches": .array(items),
+    ])
+  }
+
+  // swift-format-ignore: AlwaysUseLowerCamelCase
+  private struct ListDocumentsArgs: Decodable {
+    let limit: Int?
+    let offset: Int?
+  }
+
+  private func handleListDocuments(_ data: Data) async throws -> JSONValue {
+    let library = try requireLibrary()
+    let args = try decodeArgs(ListDocumentsArgs.self, from: data)
+    let limit = min(100, max(1, args.limit ?? 30))
+    let offset = args.offset ?? 0
+    guard offset >= 0 else {
+      throw ToolArgumentError("offset must not be negative.")
+    }
+
+    let page = try await library.listSummaries(limit, offset)
+    let summaries: [LibraryDocumentSummary] = page.summaries.map { summary in
+      guard summary.id == library.currentDocumentID else { return summary }
+      return LibraryDocumentSummary(
+        id: summary.id,
+        customTitle: titleContext.customTitle,
+        text: book.text,
+        createdAt: summary.createdAt,
+        updatedAt: summary.updatedAt)
+    }
+
+    let items: [JSONValue] = summaries.map { summary in
+      .object([
+        "document_id": .string(summary.id.uuidString),
+        "title": .string(summary.displayTitle),
+        "custom_title": summary.normalizedCustomTitle.map(JSONValue.string) ?? .null,
+        "has_custom_title": .bool(summary.normalizedCustomTitle != nil),
+        "preview": .string(summary.subtitlePreview),
+        "is_empty": .bool(summary.isTextEmpty),
+        "utf8_bytes": .int(summary.utf8Bytes),
+        "line_count": .int(summary.lineCount),
+        "created_at": .string(summary.createdAt.ISO8601Format()),
+        "updated_at": .string(summary.updatedAt.ISO8601Format()),
+        "is_current": .bool(summary.id == library.currentDocumentID),
+      ])
+    }
+
+    return .object([
+      "current_document_id": library.currentDocumentID.map { .string($0.uuidString) } ?? .null,
+      "total_documents": .int(page.totalCount),
+      "offset": .int(offset),
+      "returned_count": .int(items.count),
+      "has_more": .bool(offset + items.count < page.totalCount),
+      "documents": .array(items),
+    ])
+  }
+
+  // swift-format-ignore: AlwaysUseLowerCamelCase
+  private struct SearchDocumentsArgs: Decodable {
+    let query: String
+    let case_sensitive: Bool?
+    let whole_word: Bool?
+    let context_lines: Int?
+    let limit: Int?
+    let offset: Int?
+    let matches_per_document: Int?
+  }
+
+  private func handleSearchDocuments(_ data: Data) async throws -> JSONValue {
+    let library = try requireLibrary()
+    let args = try decodeArgs(SearchDocumentsArgs.self, from: data)
+    guard !args.query.isEmpty else {
+      throw ToolArgumentError("query must not be empty.")
+    }
+    let caseSensitive = args.case_sensitive ?? false
+    let wholeWord = args.whole_word ?? false
+    let contextLines = min(5, max(0, args.context_lines ?? 0))
+    let limit = min(25, max(1, args.limit ?? 10))
+    let offset = args.offset ?? 0
+    guard offset >= 0 else {
+      throw ToolArgumentError("offset must not be negative.")
+    }
+    let matchesPerDocument = min(5, max(1, args.matches_per_document ?? 3))
+
+    let rawDocuments = try await library.loadAllDocuments()
+    var matchingDocumentCount = 0
+    var items: [JSONValue] = []
+    items.reserveCapacity(min(limit, rawDocuments.count))
+
+    for rawDoc in rawDocuments {
+      let isCurrent = rawDoc.id == library.currentDocumentID
+      let doc =
+        isCurrent
+        ? LibraryDocument(
+          id: rawDoc.id,
+          customTitle: titleContext.customTitle,
+          text: book.text,
+          createdAt: rawDoc.createdAt,
+          updatedAt: rawDoc.updatedAt)
+        : rawDoc
+
+      let titleMatched =
+        doc.searchableTitle.map { searchable in
+          HistorySearch.containsDocumentMatch(
+            query: args.query,
+            in: searchable.text,
+            caseSensitive: caseSensitive,
+            wholeWord: wholeWord,
+            maxMatchUTF8End: searchable.visibleUTF8End)
+        } ?? false
+
+      if matchingDocumentCount >= offset && items.count < limit {
+        let bodyResult = HistorySearch.searchDocument(
+          query: args.query,
+          in: doc.text,
+          caseSensitive: caseSensitive,
+          wholeWord: wholeWord,
+          contextLines: contextLines,
+          limit: matchesPerDocument,
+          offset: 0,
+          includeEditOccurrences: false)
+
+        guard titleMatched || bodyResult.totalCount > 0 else { continue }
+        matchingDocumentCount += 1
+
+        let matchItems: [JSONValue] = bodyResult.matches.map { match in
+          .object([
+            "matched_text": .string(match.matchedText),
+            "utf8_start": .int(match.utf8Start),
+            "utf8_end": .int(match.utf8End),
+            "start_line": .int(match.startLine),
+            "end_line": .int(match.endLine),
+            "context_start_line": .int(match.contextStartLine),
+            "context_end_line": .int(match.contextEndLine),
+            "text": .string(match.text),
+            "text_truncated": .bool(match.textTruncated),
+          ])
+        }
+
+        items.append(
+          .object([
+            "document_id": .string(doc.id.uuidString),
+            "title": .string(doc.displayTitle),
+            "custom_title": doc.normalizedCustomTitle.map(JSONValue.string) ?? .null,
+            "has_custom_title": .bool(doc.normalizedCustomTitle != nil),
+            "is_current": .bool(isCurrent),
+            "updated_at": .string(doc.updatedAt.ISO8601Format()),
+            "utf8_bytes": .int(doc.text.utf8.count),
+            "line_count": .int(HistorySearch.lineCount(in: doc.text)),
+            "matched_in_title": .bool(titleMatched),
+            "total_content_matches": .int(bodyResult.totalCount),
+            "returned_match_count": .int(matchItems.count),
+            "has_more_matches": .bool(bodyResult.hasMore),
+            "matches": .array(matchItems),
+          ]))
+      } else {
+        let matched =
+          titleMatched
+          || HistorySearch.containsDocumentMatch(
+            query: args.query,
+            in: doc.text,
+            caseSensitive: caseSensitive,
+            wholeWord: wholeWord)
+        if matched {
+          matchingDocumentCount += 1
+        }
+      }
+    }
+
+    return .object([
+      "query": .string(args.query),
+      "case_sensitive": .bool(caseSensitive),
+      "whole_word": .bool(wholeWord),
+      "context_lines": .int(contextLines),
+      "matches_per_document": .int(matchesPerDocument),
+      "searched_document_count": .int(rawDocuments.count),
+      "total_matching_documents": .int(matchingDocumentCount),
+      "offset": .int(offset),
+      "returned_document_count": .int(items.count),
+      "has_more": .bool(offset + items.count < matchingDocumentCount),
+      "documents": .array(items),
+    ])
+  }
+
+  // swift-format-ignore: AlwaysUseLowerCamelCase
+  private struct ReadDocumentArgs: Decodable {
+    let document_id: String
+    let start_line: Int?
+    let end_line: Int?
+  }
+
+  private func handleReadDocument(_ data: Data) async throws -> JSONValue {
+    let library = try requireLibrary()
+    let args = try decodeArgs(ReadDocumentArgs.self, from: data)
+    let docID = try parseUUID(args.document_id, field: "document_id")
+    guard let loaded = try await library.loadDocument(docID) else {
+      throw ToolArgumentError("Document '\(args.document_id)' was not found.")
+    }
+
+    let isCurrent = docID == library.currentDocumentID
+    let doc =
+      isCurrent
+      ? LibraryDocument(
+        id: loaded.id,
+        customTitle: titleContext.customTitle,
+        text: book.text,
+        createdAt: loaded.createdAt,
+        updatedAt: loaded.updatedAt)
+      : loaded
+
+    let sliced = try sliceText(doc.text, startLine: args.start_line, endLine: args.end_line)
+    return .object([
+      "document_id": .string(doc.id.uuidString),
+      "title": .string(doc.displayTitle),
+      "custom_title": doc.normalizedCustomTitle.map(JSONValue.string) ?? .null,
+      "has_custom_title": .bool(doc.normalizedCustomTitle != nil),
+      "is_current": .bool(isCurrent),
+      "created_at": .string(doc.createdAt.ISO8601Format()),
+      "updated_at": .string(doc.updatedAt.ISO8601Format()),
+      "text": .string(sliced.text),
+      "utf8_bytes": .int(doc.text.utf8.count),
+      "line_count": .int(sliced.totalLines),
+      "sliced": .bool(sliced.sliced),
+      "start_line": sliced.startLine.map(JSONValue.int) ?? .null,
+      "end_line": sliced.endLine.map(JSONValue.int) ?? .null,
     ])
   }
 
@@ -727,6 +1103,7 @@ struct AgentToolRunner: Sendable {
   // swift-format-ignore: AlwaysUseLowerCamelCase
   private struct ProposeEditsArgs: Decodable {
     struct Source: Decodable {
+      let document_id: JSONValue?
       let revision_id: String
       let start_line: Int?
       let end_line: Int?
@@ -739,6 +1116,7 @@ struct AgentToolRunner: Sendable {
         case selection
       }
 
+      let document_id: JSONValue?
       let target: Target?
       let old_text: String
       let new_text: String?
@@ -774,6 +1152,16 @@ struct AgentToolRunner: Sendable {
     resolvedEdits.reserveCapacity(args.edits.count)
 
     for (index, spec) in args.edits.enumerated() {
+      if let editDocID = spec.document_id, editDocID != .null {
+        throw ToolArgumentError(
+          "Edit at index \(index): 'propose_edits' only applies to the current document and does not accept 'document_id'; other documents are read-only."
+        )
+      }
+      if let sourceDocID = spec.source?.document_id, sourceDocID != .null {
+        throw ToolArgumentError(
+          "Edit at index \(index): source only copies from historical revisions of the current document and does not accept 'document_id'."
+        )
+      }
       let insertedText = try resolveInsertedText(spec: spec, index: index)
       guard !spec.old_text.utf8.elementsEqual(insertedText.utf8) else {
         throw ToolArgumentError("Edit at index \(index) makes no change.")
@@ -1076,23 +1464,71 @@ struct AgentToolRunner: Sendable {
     }
   }
 
+  private enum DocumentIDRejectionScope {
+    case currentRead
+    case currentProposal
+    case libraryList
+    case librarySearch
+  }
+
+  // swift-format-ignore: AlwaysUseLowerCamelCase
+  private struct UnexpectedDocumentIDArgs: Decodable {
+    let document_id: JSONValue?
+  }
+
+  private func rejectUnexpectedDocumentID(
+    in data: Data,
+    toolName: String,
+    scope: DocumentIDRejectionScope
+  ) throws {
+    let args = try decodeArgs(UnexpectedDocumentIDArgs.self, from: data)
+    guard let rawDocumentID = args.document_id, rawDocumentID != .null else {
+      return
+    }
+    switch scope {
+    case .currentRead:
+      throw ToolArgumentError(
+        "'\(toolName)' only operates on the current document and does not accept 'document_id'. Use 'read_document' or 'search_documents' to inspect other active documents."
+      )
+    case .currentProposal:
+      throw ToolArgumentError(
+        "'\(toolName)' only applies to the current document and does not accept 'document_id'; other documents are read-only."
+      )
+    case .libraryList:
+      throw ToolArgumentError(
+        "'\(toolName)' lists all active documents and does not accept 'document_id'. Use 'read_document' to inspect a specific document."
+      )
+    case .librarySearch:
+      throw ToolArgumentError(
+        "'\(toolName)' searches all active documents and does not accept 'document_id'. Use 'search_document' to search the current document or 'read_document' to inspect a specific document."
+      )
+    }
+  }
+
+  private func requireLibrary() throws -> DocumentLibrary {
+    guard let library else {
+      throw ToolArgumentError("Document library is unavailable.")
+    }
+    return library
+  }
+
   private func sliceText(
     _ text: String, startLine: Int?, endLine: Int?
-  ) throws -> (text: String, totalLines: Int, sliced: Bool) {
+  ) throws -> (text: String, totalLines: Int, startLine: Int?, endLine: Int?, sliced: Bool) {
     let lines = HistorySearch.splitLines(text)
     let total = lines.count
     guard startLine != nil || endLine != nil else {
-      return (text, total, false)
+      return (text, total, total > 0 ? 1 : nil, total > 0 ? total : nil, false)
     }
     guard total > 0 else {
-      return ("", 0, true)
+      return ("", 0, nil, nil, true)
     }
     let start = max(1, startLine ?? 1)
     let end = min(total, endLine ?? total)
     guard start <= end else {
       throw ToolArgumentError("Invalid line range \(start)...\(end) for \(total)-line document.")
     }
-    return (lines[(start - 1)..<end].joined(separator: "\n"), total, true)
+    return (lines[(start - 1)..<end].joined(separator: "\n"), total, start, end, true)
   }
 
   private func sliceExactLines(

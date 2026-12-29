@@ -198,7 +198,7 @@ struct UndoGroupingTests {
     #expect(book.text == "hello")
   }
 
-  @Test func testUTF16ReplacementAndCursorConversion() throws {
+  @Test func testUTF16ReplacementAndCursorConversion() async throws {
     // Emoji + decomposed scalar + CRLF.
     let text = "👩🏽‍💻 e\u{301}\r\nend"
 
@@ -279,7 +279,7 @@ struct UndoGroupingTests {
     var flagBook = Notebook()
     try flagBook.commit([.between("", flagText)], base: flagBook.head, origin: .writer)
     var flagRunner = AgentToolRunner(book: flagBook, selection: snappedFlagCursor)
-    _ = flagRunner.execute(
+    _ = await flagRunner.execute(
       name: "propose_edits",
       argumentsJSON:
         "{\"edits\":[{\"old_text\":\"\",\"new_text\":\"X\",\"insert_at\":\"after_selection\"}]}")

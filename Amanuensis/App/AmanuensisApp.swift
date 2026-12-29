@@ -434,6 +434,9 @@ final class EditorStore: ObservableObject {
     let requestCustomTitle = activeDocumentCustomTitle
     let targetDocumentID = activeDocumentID
     let generation = conversationGeneration
+    let library = makeAssistantDocumentLibrary(
+      currentDocumentID: targetDocumentID,
+      expectedGeneration: generation)
     let requestID = UUID()
     activeRequestID = requestID
     assistantStatus = AssistantClient.Progress.thinking.displayText
@@ -452,6 +455,7 @@ final class EditorStore: ObservableObject {
           in: requestBook,
           selection: selection,
           customTitle: requestCustomTitle,
+          library: library,
           onProgress: { [weak self] progress in
             Task { @MainActor in
               if let self, self.activeRequestID == requestID {
@@ -480,6 +484,68 @@ final class EditorStore: ObservableObject {
       }
     }
     return true
+  }
+
+  private func assistantLibraryDatabase(
+    expectedDocumentID: UUID?,
+    expectedGeneration: Int
+  ) -> NotebookDatabase? {
+    guard
+      !locked,
+      let database,
+      conversationGeneration == expectedGeneration,
+      activeDocumentID == expectedDocumentID
+    else {
+      return nil
+    }
+    return database
+  }
+
+  private func makeAssistantDocumentLibrary(
+    currentDocumentID: UUID?,
+    expectedGeneration: Int
+  ) -> DocumentLibrary {
+    DocumentLibrary(
+      currentDocumentID: currentDocumentID,
+      listSummaries: { [weak self] limit, offset in
+        try Task.checkCancellation()
+        return try await MainActor.run {
+          guard
+            let self,
+            let database = self.assistantLibraryDatabase(
+              expectedDocumentID: currentDocumentID, expectedGeneration: expectedGeneration)
+          else {
+            throw AssistantClient.Failure(message: "Document library is no longer available.")
+          }
+          return try database.activeLibraryDocumentSummaries(limit: limit, offset: offset)
+        }
+      },
+      loadAllDocuments: { [weak self] in
+        try Task.checkCancellation()
+        return try await MainActor.run {
+          guard
+            let self,
+            let database = self.assistantLibraryDatabase(
+              expectedDocumentID: currentDocumentID, expectedGeneration: expectedGeneration)
+          else {
+            throw AssistantClient.Failure(message: "Document library is no longer available.")
+          }
+          return try database.activeLibraryDocuments()
+        }
+      },
+      loadDocument: { [weak self] documentID in
+        try Task.checkCancellation()
+        return try await MainActor.run {
+          guard
+            let self,
+            let database = self.assistantLibraryDatabase(
+              expectedDocumentID: currentDocumentID, expectedGeneration: expectedGeneration)
+          else {
+            throw AssistantClient.Failure(message: "Document library is no longer available.")
+          }
+          return try database.activeLibraryDocument(id: documentID)
+        }
+      })
   }
 
   func cancelAssistantRequest() {

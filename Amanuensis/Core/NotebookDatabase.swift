@@ -59,6 +59,11 @@ struct DocumentSummary: Identifiable, Equatable, Sendable {
     return collapsed.isEmpty ? nil : collapsed
   }
 
+  struct SearchableTitle: Equatable, Sendable {
+    let text: String
+    let visibleUTF8End: Int
+  }
+
   static func derivedTitle(from text: String, maxCharacters: Int = 80) -> String? {
     var lineStart = text.startIndex
     var index = text.startIndex
@@ -79,6 +84,47 @@ struct DocumentSummary: Identifiable, Equatable, Sendable {
       if !cleaned.isEmpty {
         return cleaned
       }
+    }
+    return nil
+  }
+
+  /// Title text eligible for literal search: the normalized custom title if set, or the visible
+  /// auto-derived title retaining the first omitted character when truncated so whole-word
+  /// matching does not treat the truncation cutoff as an artificial word boundary.
+  static func searchableTitle(
+    customTitle: String?,
+    text: String,
+    maxCharacters: Int = 80
+  ) -> SearchableTitle? {
+    if let custom = normalizedTitle(customTitle) {
+      return SearchableTitle(text: custom, visibleUTF8End: custom.utf8.count)
+    }
+
+    func searchableSegment(_ line: Substring) -> SearchableTitle? {
+      let (segment, truncated) = collapsedSegment(line, maxCharacters: maxCharacters)
+      guard !segment.isEmpty else { return nil }
+      if !truncated {
+        return SearchableTitle(text: segment, visibleUTF8End: segment.utf8.count)
+      }
+      let visibleEnd = segment.prefix(max(0, maxCharacters - 1)).utf8.count
+      return SearchableTitle(text: segment, visibleUTF8End: visibleEnd)
+    }
+
+    var lineStart = text.startIndex
+    var index = text.startIndex
+    while index < text.endIndex {
+      if text[index].isNewline {
+        if let result = searchableSegment(text[lineStart..<index]) {
+          return result
+        }
+        index = text.index(after: index)
+        lineStart = index
+      } else {
+        index = text.index(after: index)
+      }
+    }
+    if lineStart < text.endIndex {
+      return searchableSegment(text[lineStart..<text.endIndex])
     }
     return nil
   }
@@ -199,6 +245,81 @@ struct DocumentSummary: Identifiable, Equatable, Sendable {
       }
     }
     return result
+  }
+}
+
+struct LibraryDocument: Identifiable, Equatable, Sendable {
+  let id: UUID
+  let customTitle: String?
+  let text: String
+  let createdAt: Date
+  let updatedAt: Date
+
+  var normalizedCustomTitle: String? {
+    DocumentSummary.normalizedTitle(customTitle)
+  }
+
+  var displayTitle: String {
+    normalizedCustomTitle ?? DocumentSummary.derivedTitle(from: text) ?? "Untitled"
+  }
+
+  var searchableTitle: DocumentSummary.SearchableTitle? {
+    DocumentSummary.searchableTitle(customTitle: customTitle, text: text)
+  }
+}
+
+struct LibraryDocumentSummaryPage: Equatable, Sendable {
+  let summaries: [LibraryDocumentSummary]
+  let totalCount: Int
+}
+
+struct LibraryDocumentSummary: Identifiable, Equatable, Sendable {
+  let id: UUID
+  let customTitle: String?
+  let autoTitle: String
+  let subtitlePreview: String
+  let isTextEmpty: Bool
+  let utf8Bytes: Int
+  let lineCount: Int
+  let createdAt: Date
+  let updatedAt: Date
+
+  var normalizedCustomTitle: String? {
+    DocumentSummary.normalizedTitle(customTitle)
+  }
+
+  var displayTitle: String {
+    normalizedCustomTitle ?? autoTitle
+  }
+
+  init(
+    id: UUID,
+    customTitle: String?,
+    text: String,
+    createdAt: Date,
+    updatedAt: Date
+  ) {
+    let normalized = DocumentSummary.normalizedTitle(customTitle)
+    let derived = DocumentSummary.deriveTitleAndSubtitle(
+      from: text, hasCustomTitle: normalized != nil)
+    self.id = id
+    self.customTitle = normalized
+    self.autoTitle = derived.autoTitle
+    self.subtitlePreview = derived.subtitlePreview
+    self.isTextEmpty = text.isEmpty
+    self.utf8Bytes = text.utf8.count
+    self.lineCount = HistorySearch.lineCount(in: text)
+    self.createdAt = createdAt
+    self.updatedAt = updatedAt
+  }
+
+  init(document: LibraryDocument) {
+    self.init(
+      id: document.id,
+      customTitle: document.customTitle,
+      text: document.text,
+      createdAt: document.createdAt,
+      updatedAt: document.updatedAt)
   }
 }
 
@@ -550,6 +671,87 @@ final class NotebookDatabase {
       }
     }
     return matches
+  }
+
+  func activeLibraryDocumentSummaries(
+    limit: Int,
+    offset: Int
+  ) throws -> LibraryDocumentSummaryPage {
+    let clampedLimit = max(0, limit)
+    let clampedOffset = max(0, offset)
+    let totalCount =
+      try querySingle(
+        "SELECT COUNT(*) FROM documents WHERE deleted_at IS NULL;"
+      ) { stmt in
+        Int(sqlite3_column_int64(stmt, 0))
+      } ?? 0
+    guard clampedLimit > 0, clampedOffset < totalCount else {
+      return LibraryDocumentSummaryPage(summaries: [], totalCount: totalCount)
+    }
+    var results: [LibraryDocumentSummary] = []
+    results.reserveCapacity(min(clampedLimit, totalCount - clampedOffset))
+    try queryEach(
+      """
+      SELECT id, title, text, created_at, updated_at
+      FROM documents
+      WHERE deleted_at IS NULL
+      ORDER BY updated_at DESC, created_at DESC, id ASC
+      LIMIT ? OFFSET ?;
+      """,
+      bind: { stmt in
+        try bindInt64(stmt, 1, Int64(clampedLimit))
+        try bindInt64(stmt, 2, Int64(clampedOffset))
+      }
+    ) { stmt in
+      let doc = try parseLibraryDocument(stmt)
+      results.append(LibraryDocumentSummary(document: doc))
+    }
+    return LibraryDocumentSummaryPage(summaries: results, totalCount: totalCount)
+  }
+
+  func activeLibraryDocuments() throws -> [LibraryDocument] {
+    var results: [LibraryDocument] = []
+    try queryEach(
+      """
+      SELECT id, title, text, created_at, updated_at
+      FROM documents
+      WHERE deleted_at IS NULL
+      ORDER BY updated_at DESC, created_at DESC, id ASC;
+      """
+    ) { stmt in
+      results.append(try parseLibraryDocument(stmt))
+    }
+    return results
+  }
+
+  func activeLibraryDocument(id documentID: UUID) throws -> LibraryDocument? {
+    try querySingle(
+      """
+      SELECT id, title, text, created_at, updated_at
+      FROM documents
+      WHERE id = ? AND deleted_at IS NULL;
+      """,
+      bind: { stmt in
+        try bindText(stmt, 1, documentID.uuidString)
+      }
+    ) { stmt in
+      try parseLibraryDocument(stmt)
+    }
+  }
+
+  private func parseLibraryDocument(_ stmt: OpaquePointer) throws -> LibraryDocument {
+    let idString = try columnText(stmt, 0)
+    guard let id = UUID(uuidString: idString) else { throw NotebookError.invalidHistory }
+    let customTitle = columnOptionalText(stmt, 1)
+    let text = try columnText(stmt, 2)
+    let createdAt = Date(timeIntervalSinceReferenceDate: sqlite3_column_double(stmt, 3))
+    let updatedAt = Date(timeIntervalSinceReferenceDate: sqlite3_column_double(stmt, 4))
+    return LibraryDocument(
+      id: id,
+      customTitle: customTitle,
+      text: text,
+      createdAt: createdAt,
+      updatedAt: updatedAt)
   }
 
   // MARK: - Multi-Document Lifecycle

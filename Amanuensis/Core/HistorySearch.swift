@@ -81,6 +81,15 @@ enum HistorySearch {
       .map { String(decoding: $0, as: UTF8.self) }
   }
 
+  static func lineCount(in text: String) -> Int {
+    guard !text.isEmpty else { return 0 }
+    var count = 1
+    for byte in text.utf8 where byte == 0x0A {
+      count += 1
+    }
+    return count
+  }
+
   private static let snippetTruncationThresholdBytes = 600
   private static let truncatedSnippetMarginBytes = 200
 
@@ -106,6 +115,27 @@ enum HistorySearch {
     return offsets
   }
 
+  static func containsDocumentMatch(
+    query: String,
+    in text: String,
+    caseSensitive: Bool = false,
+    wholeWord: Bool = false,
+    maxMatchUTF8End: Int? = nil
+  ) -> Bool {
+    guard !query.isEmpty, !text.isEmpty else { return false }
+    if let maxMatchUTF8End, maxMatchUTF8End <= 0 { return false }
+    let bytes = Array(text.utf8)
+    return !documentMatchRanges(
+      query: query,
+      in: text,
+      bytes: bytes,
+      caseSensitive: caseSensitive,
+      wholeWord: wholeWord,
+      maxMatches: 1,
+      maxMatchUTF8End: maxMatchUTF8End
+    ).isEmpty
+  }
+
   static func searchDocument(
     query: String,
     in text: String,
@@ -113,7 +143,8 @@ enum HistorySearch {
     wholeWord: Bool = false,
     contextLines: Int = 0,
     limit: Int = 20,
-    offset: Int = 0
+    offset: Int = 0,
+    includeEditOccurrences: Bool = true
   ) -> DocumentSearchResult {
     guard !query.isEmpty, !text.isEmpty, limit > 0, offset >= 0 else {
       return DocumentSearchResult(matches: [], totalCount: 0, hasMore: false)
@@ -121,97 +152,15 @@ enum HistorySearch {
 
     let clampedContext = max(0, contextLines)
     let bytes = Array(text.utf8)
-    let needle = Array(query.utf8)
-    let allRanges: [Range<Int>]
-
-    func isWordScalar(_ scalar: Unicode.Scalar) -> Bool {
-      if scalar == "_" || scalar.properties.isAlphabetic { return true }
-      switch scalar.properties.generalCategory {
-      case .decimalNumber, .nonspacingMark, .spacingMark:
-        return true
-      default:
-        return false
-      }
-    }
-
-    func passesWholeWord(utf8Start: Int, utf8End: Int) -> Bool {
-      guard wholeWord else { return true }
-      let lowerIdx = text.utf8.index(text.utf8.startIndex, offsetBy: utf8Start)
-      let upperIdx = text.utf8.index(text.utf8.startIndex, offsetBy: utf8End)
-      guard
-        let lowerScalar = lowerIdx.samePosition(in: text.unicodeScalars),
-        let upperScalar = upperIdx.samePosition(in: text.unicodeScalars)
-      else {
-        return false
-      }
-      if lowerScalar > text.unicodeScalars.startIndex {
-        let prev = text.unicodeScalars[text.unicodeScalars.index(before: lowerScalar)]
-        if isWordScalar(prev) { return false }
-      }
-      if upperScalar < text.unicodeScalars.endIndex {
-        let next = text.unicodeScalars[upperScalar]
-        if isWordScalar(next) { return false }
-      }
-      return true
-    }
+    let allRanges = documentMatchRanges(
+      query: query,
+      in: text,
+      bytes: bytes,
+      caseSensitive: caseSensitive,
+      wholeWord: wholeWord)
 
     func isScalarBoundary(_ i: Int) -> Bool {
       i == bytes.count || (bytes[i] & 0xC0) != 0x80
-    }
-
-    if caseSensitive {
-      var ranges: [Range<Int>] = []
-      let n = needle.count
-      if n <= bytes.count {
-        let first = needle[0]
-        let limitIndex = bytes.count - n
-        var i = 0
-        while i <= limitIndex {
-          if bytes[i] == first && isScalarBoundary(i) && isScalarBoundary(i + n) {
-            var matched = true
-            var k = 1
-            while k < n {
-              if bytes[i + k] != needle[k] {
-                matched = false
-                break
-              }
-              k += 1
-            }
-            if matched && passesWholeWord(utf8Start: i, utf8End: i + n) {
-              ranges.append(i..<(i + n))
-              i += n
-              continue
-            }
-          }
-          i += 1
-        }
-      }
-      allRanges = ranges
-    } else {
-      var ranges: [Range<Int>] = []
-      var cursor = text.startIndex
-      while cursor < text.endIndex,
-        let range = text.range(
-          of: query, options: [.caseInsensitive], range: cursor..<text.endIndex)
-      {
-        guard range.lowerBound < range.upperBound else {
-          cursor = text.index(after: cursor)
-          continue
-        }
-        if let lowerUTF8 = range.lowerBound.samePosition(in: text.utf8),
-          let upperUTF8 = range.upperBound.samePosition(in: text.utf8)
-        {
-          let start = text.utf8.distance(from: text.utf8.startIndex, to: lowerUTF8)
-          let end = text.utf8.distance(from: text.utf8.startIndex, to: upperUTF8)
-          if passesWholeWord(utf8Start: start, utf8End: end) {
-            ranges.append(start..<end)
-            cursor = range.upperBound
-            continue
-          }
-        }
-        cursor = text.index(after: range.lowerBound)
-      }
-      allRanges = ranges
     }
 
     let totalCount = allRanges.count
@@ -270,15 +219,23 @@ enum HistorySearch {
 
     for range in page {
       let matchedBytes = Array(bytes[range])
-      let exactOffsets: [Int]
-      if let cached = exactOffsetsCache[matchedBytes] {
-        exactOffsets = cached
+      let editOccurrence: Int
+      let editOccurrenceCount: Int
+      if includeEditOccurrences {
+        let exactOffsets: [Int]
+        if let cached = exactOffsetsCache[matchedBytes] {
+          exactOffsets = cached
+        } else {
+          let computed = literalUTF8Offsets(of: matchedBytes, in: bytes)
+          exactOffsetsCache[matchedBytes] = computed
+          exactOffsets = computed
+        }
+        editOccurrence = (exactOffsets.firstIndex(of: range.lowerBound) ?? 0) + 1
+        editOccurrenceCount = exactOffsets.count
       } else {
-        let computed = literalUTF8Offsets(of: matchedBytes, in: bytes)
-        exactOffsetsCache[matchedBytes] = computed
-        exactOffsets = computed
+        editOccurrence = 0
+        editOccurrenceCount = 0
       }
-      let editOccurrence = (exactOffsets.firstIndex(of: range.lowerBound) ?? 0) + 1
 
       let startLine = lineNumber(forUTF8Offset: range.lowerBound)
       let endLine = lineNumber(forUTF8Offset: max(range.lowerBound, range.upperBound - 1))
@@ -299,7 +256,7 @@ enum HistorySearch {
           contextStartLine: ctxStart,
           contextEndLine: ctxEnd,
           editOccurrence: editOccurrence,
-          editOccurrenceCount: exactOffsets.count,
+          editOccurrenceCount: editOccurrenceCount,
           text: snippet.text,
           textTruncated: snippet.truncated))
     }
@@ -308,6 +265,111 @@ enum HistorySearch {
       matches: matches,
       totalCount: totalCount,
       hasMore: pageEnd < totalCount)
+  }
+
+  private static func documentMatchRanges(
+    query: String,
+    in text: String,
+    bytes: [UInt8],
+    caseSensitive: Bool,
+    wholeWord: Bool,
+    maxMatches: Int? = nil,
+    maxMatchUTF8End: Int? = nil
+  ) -> [Range<Int>] {
+    let needle = Array(query.utf8)
+    let endCap = min(bytes.count, maxMatchUTF8End ?? bytes.count)
+
+    func isWordScalar(_ scalar: Unicode.Scalar) -> Bool {
+      if scalar == "_" || scalar.properties.isAlphabetic { return true }
+      switch scalar.properties.generalCategory {
+      case .decimalNumber, .nonspacingMark, .spacingMark:
+        return true
+      default:
+        return false
+      }
+    }
+
+    func passesWholeWord(utf8Start: Int, utf8End: Int) -> Bool {
+      guard wholeWord else { return true }
+      let lowerIdx = text.utf8.index(text.utf8.startIndex, offsetBy: utf8Start)
+      let upperIdx = text.utf8.index(text.utf8.startIndex, offsetBy: utf8End)
+      guard
+        let lowerScalar = lowerIdx.samePosition(in: text.unicodeScalars),
+        let upperScalar = upperIdx.samePosition(in: text.unicodeScalars)
+      else {
+        return false
+      }
+      if lowerScalar > text.unicodeScalars.startIndex {
+        let prev = text.unicodeScalars[text.unicodeScalars.index(before: lowerScalar)]
+        if isWordScalar(prev) { return false }
+      }
+      if upperScalar < text.unicodeScalars.endIndex {
+        let next = text.unicodeScalars[upperScalar]
+        if isWordScalar(next) { return false }
+      }
+      return true
+    }
+
+    func isScalarBoundary(_ i: Int) -> Bool {
+      i == bytes.count || (bytes[i] & 0xC0) != 0x80
+    }
+
+    var ranges: [Range<Int>] = []
+    if caseSensitive {
+      let n = needle.count
+      if n <= endCap {
+        let first = needle[0]
+        let limitIndex = endCap - n
+        var i = 0
+        while i <= limitIndex {
+          if bytes[i] == first && isScalarBoundary(i) && isScalarBoundary(i + n) {
+            var matched = true
+            var k = 1
+            while k < n {
+              if bytes[i + k] != needle[k] {
+                matched = false
+                break
+              }
+              k += 1
+            }
+            if matched && passesWholeWord(utf8Start: i, utf8End: i + n) {
+              ranges.append(i..<(i + n))
+              if let maxMatches, ranges.count >= maxMatches { return ranges }
+              i += n
+              continue
+            }
+          }
+          i += 1
+        }
+      }
+      return ranges
+    }
+
+    var cursor = text.startIndex
+    while cursor < text.endIndex,
+      let range = text.range(
+        of: query, options: [.caseInsensitive], range: cursor..<text.endIndex)
+    {
+      guard range.lowerBound < range.upperBound else {
+        cursor = text.index(after: cursor)
+        continue
+      }
+      if let lowerUTF8 = range.lowerBound.samePosition(in: text.utf8),
+        let upperUTF8 = range.upperBound.samePosition(in: text.utf8)
+      {
+        let start = text.utf8.distance(from: text.utf8.startIndex, to: lowerUTF8)
+        if start >= endCap { break }
+        let end = text.utf8.distance(from: text.utf8.startIndex, to: upperUTF8)
+        if end <= endCap && passesWholeWord(utf8Start: start, utf8End: end) {
+          ranges.append(start..<end)
+          if let maxMatches, ranges.count >= maxMatches { return ranges }
+          cursor = range.upperBound
+          continue
+        }
+      }
+      cursor = text.index(after: range.lowerBound)
+    }
+    return ranges
   }
 
   static func currentBranchIDs(in book: Notebook) -> Set<UUID> {

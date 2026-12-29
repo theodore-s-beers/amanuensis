@@ -79,7 +79,7 @@ struct SettingsView: View {
             .foregroundStyle(Theme.primaryText)
         } footer: {
           Text(
-            "Use a model that supports Chat Completions with tool calling. Sending a message can share the document, selection, recent conversation, and requested revision history with this provider."
+            "Use a model that supports Chat Completions with tool calling. Sending a message can share the current document, selection, recent conversation, requested revision history, and other active (non-trashed) documents with this provider."
           )
           .foregroundStyle(Theme.secondaryText)
         }

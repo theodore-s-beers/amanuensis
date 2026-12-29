@@ -292,7 +292,7 @@ final class EditorIntegrationTests: XCTestCase {
 
   // MARK: - 5. Unicode grapheme safety & editor/assistant selection agreement
 
-  func testUnicodeRestoreAndCaretSelectionAgreement() throws {
+  func testUnicodeRestoreAndCaretSelectionAgreement() async throws {
     fixture.focusEditor()
 
     // 1) Restoring history where the old UTF-16 offset splits a surrogate pair must snap cleanly.
@@ -302,7 +302,7 @@ final class EditorIntegrationTests: XCTestCase {
     fixture.placeCaret(at: 3)  // Offset 3 would land inside the second rocket's surrogate pair.
 
     XCTAssertTrue(fixture.store.restore(rocketsRevision))
-    fixture.settle()
+    await fixture.settleAsync()
     fixture.assertConsistent(text: "🚀🚀🚀🚀🚀", selection: NSRange(location: 2, length: 0))
 
     fixture.type("X")
@@ -315,13 +315,13 @@ final class EditorIntegrationTests: XCTestCase {
       base: fixture.store.book.head,
       edits: [Edit(offset: 5, removed: " ", inserted: "")])
     XCTAssertTrue(fixture.controller.applyProposal(joinFlagProposal, in: fixture.store))
-    fixture.settle()
+    await fixture.settleAsync()
     fixture.assertConsistent(text: "A🇺🇸B", selection: NSRange(location: 1, length: 0))
 
     var runner = AgentToolRunner(
       book: fixture.store.book,
       selection: fixture.controller.assistantSelectionRange(in: fixture.store))
-    let toolOutput = runner.execute(
+    let toolOutput = await runner.execute(
       name: "propose_edits",
       argumentsJSON: """
         {"edits":[{"old_text":"","new_text":"X","insert_at":"after_selection"}]}
@@ -330,7 +330,7 @@ final class EditorIntegrationTests: XCTestCase {
       toolOutput.contains("\"status\":\"staged\""), "Unexpected tool output: \(toolOutput)")
     let flagInsertProposal = try XCTUnwrap(runner.stagedProposal)
     XCTAssertTrue(fixture.controller.applyProposal(flagInsertProposal, in: fixture.store))
-    fixture.settle()
+    await fixture.settleAsync()
     XCTAssertEqual(fixture.store.book.text, "AX🇺🇸B")
     XCTAssertEqual(fixture.textView.text, "AX🇺🇸B")
 
@@ -342,11 +342,11 @@ final class EditorIntegrationTests: XCTestCase {
     fixture.assertConsistent(text: "The bat sat", selection: NSRange(location: 7, length: 0))
 
     fixture.controller.performUndo(in: fixture.store)
-    fixture.settle()
+    await fixture.settleAsync()
     fixture.assertConsistent(text: "The cat sat", selection: NSRange(location: 4, length: 0))
 
     fixture.controller.performRedo(in: fixture.store)
-    fixture.settle()
+    await fixture.settleAsync()
     fixture.assertConsistent(text: "The bat sat", selection: NSRange(location: 7, length: 0))
 
     fixture.commitText("aaaa")
@@ -355,7 +355,7 @@ final class EditorIntegrationTests: XCTestCase {
     fixture.assertConsistent(text: "aaaaa", selection: NSRange(location: 2, length: 0))
 
     fixture.controller.performUndo(in: fixture.store)
-    fixture.settle()
+    await fixture.settleAsync()
     fixture.assertConsistent(text: "aaaa", selection: NSRange(location: 1, length: 0))
   }
 
@@ -854,6 +854,150 @@ final class EditorIntegrationTests: XCTestCase {
       store.book.messages.compactMap(\.renameProposal),
       [RenameProposal(title: "Scribe's Notes"), RenameProposal(title: nil)])
   }
+
+  func testCrossDocumentLibraryToolsReadSearchExcludeTrashAndPinCurrentDocument() async throws {
+    let store = fixture.store
+    let doc1ID = try XCTUnwrap(store.activeDocumentID)
+    XCTAssertTrue(
+      store.commit(
+        [.between("", "Current draft mentions lantern once.")],
+        base: store.book.head,
+        origin: .writer))
+    XCTAssertTrue(store.renameDocument(doc1ID, title: "Active Draft"))
+
+    XCTAssertTrue(store.createNewDocument())
+    let doc2ID = try XCTUnwrap(store.activeDocumentID)
+    XCTAssertTrue(
+      store.commit(
+        [.between("", "Line one\nReference note about lantern glow\nLine three")],
+        base: store.book.head,
+        origin: .writer))
+    XCTAssertTrue(store.renameDocument(doc2ID, title: "Field Notes"))
+
+    XCTAssertTrue(store.createNewDocument())
+    let trashedID = try XCTUnwrap(store.activeDocumentID)
+    XCTAssertTrue(
+      store.commit(
+        [.between("", "Secret lantern note in trash")],
+        base: store.book.head,
+        origin: .writer))
+    XCTAssertTrue(store.renameDocument(trashedID, title: "Trashed Secret"))
+    XCTAssertTrue(store.moveDocumentToTrash(trashedID))
+
+    XCTAssertTrue(store.openDocument(doc1ID))
+    fixture.settle()
+
+    final class Recorder: @unchecked Sendable {
+      private let lock = NSLock()
+      private var _round = 0
+      private var _bodies: [String] = []
+      var bodies: [String] {
+        lock.lock()
+        defer { lock.unlock() }
+        return _bodies
+      }
+      func record(body: String) -> Int {
+        lock.lock()
+        defer { lock.unlock() }
+        _round += 1
+        _bodies.append(body)
+        return _round
+      }
+    }
+    let recorder = Recorder()
+
+    let started = store.sendAssistantMessage(
+      prompt: "Check my other notes for lantern.",
+      selection: NSRange(location: 0, length: 0),
+      provider: .openAI,
+      model: "gpt-4o",
+      key: "sk-test",
+      transport: { request in
+        let body = String(decoding: request.httpBody ?? Data(), as: UTF8.self)
+        let round = recorder.record(body: body)
+        let http = HTTPURLResponse(
+          url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+        if round == 1 {
+          // Mutate the current document while the assistant request is in flight: cross-document
+          // tools must still see the pinned snapshot of the current document from send time.
+          await MainActor.run {
+            _ = store.commit(
+              [.between(store.book.text, "Edited mid-flight without keyword.")],
+              base: store.book.head,
+              origin: .writer)
+          }
+          let payload = """
+            {"choices":[{"message":{"role":"assistant","content":null,"tool_calls":[
+              {"id":"c1","type":"function","function":{"name":"list_documents","arguments":"{}"}},
+              {"id":"c2","type":"function","function":{"name":"search_documents","arguments":"{\\"query\\":\\"lantern\\"}"}},
+              {"id":"c3","type":"function","function":{"name":"read_document","arguments":"{\\"document_id\\":\\"\(doc2ID.uuidString)\\",\\"start_line\\":2,\\"end_line\\":2}"}},
+              {"id":"c4","type":"function","function":{"name":"read_document","arguments":"{\\"document_id\\":\\"\(doc1ID.uuidString)\\"}"}},
+              {"id":"c5","type":"function","function":{"name":"read_document","arguments":"{\\"document_id\\":\\"\(trashedID.uuidString)\\"}"}}
+            ]}}]}
+            """
+          return (Data(payload.utf8), http)
+        }
+        let payload =
+          #"{"choices":[{"message":{"role":"assistant","content":"Found lantern in Field Notes and the current draft."}}]}"#
+        return (Data(payload.utf8), http)
+      })
+    XCTAssertTrue(started)
+
+    let deadline = Date().addingTimeInterval(3.0)
+    while Date() < deadline && store.isSendingAssistantRequest {
+      try? await Task.sleep(for: .milliseconds(15))
+    }
+    XCTAssertFalse(store.isSendingAssistantRequest)
+    fixture.settle()
+
+    XCTAssertEqual(recorder.bodies.count, 2)
+    let firstBody = recorder.bodies[0]
+    let secondBody = recorder.bodies[1]
+    XCTAssertTrue(firstBody.contains("Current document ID: \(doc1ID.uuidString)"))
+    XCTAssertTrue(firstBody.contains("\"list_documents\""))
+    XCTAssertTrue(firstBody.contains("\"search_documents\""))
+    XCTAssertTrue(firstBody.contains("\"read_document\""))
+
+    // Parse tool responses from the second request body.
+    let secondJSON = try XCTUnwrap(
+      JSONSerialization.jsonObject(with: Data(secondBody.utf8)) as? [String: Any])
+    let messages = try XCTUnwrap(secondJSON["messages"] as? [[String: Any]])
+    let toolOutputs = Dictionary(
+      uniqueKeysWithValues: messages.compactMap { msg -> (String, String)? in
+        guard (msg["role"] as? String) == "tool",
+          let id = msg["tool_call_id"] as? String,
+          let content = msg["content"] as? String
+        else { return nil }
+        return (id, content)
+      })
+
+    let listOutput = try XCTUnwrap(toolOutputs["c1"])
+    XCTAssertTrue(listOutput.contains(doc1ID.uuidString))
+    XCTAssertTrue(listOutput.contains(doc2ID.uuidString))
+    XCTAssertFalse(listOutput.contains(trashedID.uuidString))
+    XCTAssertFalse(listOutput.contains("Trashed Secret"))
+
+    let searchOutput = try XCTUnwrap(toolOutputs["c2"])
+    XCTAssertTrue(searchOutput.contains("\"total_matching_documents\":2"))
+    XCTAssertTrue(searchOutput.contains(doc1ID.uuidString))
+    XCTAssertTrue(searchOutput.contains(doc2ID.uuidString))
+    XCTAssertFalse(searchOutput.contains(trashedID.uuidString))
+    XCTAssertFalse(searchOutput.contains("Secret lantern"))
+
+    let readOther = try XCTUnwrap(toolOutputs["c3"])
+    XCTAssertTrue(readOther.contains("Reference note about lantern glow"))
+    XCTAssertTrue(readOther.contains("\"is_current\":false"))
+    XCTAssertTrue(readOther.contains("\"sliced\":true"))
+
+    let readCurrent = try XCTUnwrap(toolOutputs["c4"])
+    XCTAssertTrue(readCurrent.contains("Current draft mentions lantern once."))
+    XCTAssertFalse(readCurrent.contains("Edited mid-flight"))
+    XCTAssertTrue(readCurrent.contains("\"is_current\":true"))
+
+    let readTrashed = try XCTUnwrap(toolOutputs["c5"])
+    XCTAssertTrue(readTrashed.contains("\"error\""))
+    XCTAssertFalse(readTrashed.contains("Secret lantern"))
+  }
 }
 
 // MARK: - Reusable Test Fixture
@@ -895,6 +1039,14 @@ private final class EditorFixture {
 
   func settle(ticks: Int = 5) {
     Self.settle(window, ticks: ticks)
+  }
+
+  func settleAsync(ticks: Int = 5) async {
+    for _ in 0..<ticks {
+      window.layoutIfNeeded()
+      try? await Task.sleep(for: .milliseconds(15))
+    }
+    window.layoutIfNeeded()
   }
 
   static func mount<V: View>(
