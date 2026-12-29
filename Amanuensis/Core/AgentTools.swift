@@ -239,6 +239,20 @@ struct AgentToolRunner: Sendable {
         "required": .array([.string("query")]),
       ])),
     ToolDefinition(
+      name: "analyze_document",
+      description:
+        "Run deterministic read-only text checks on the full current document, returning neutral factual counts and bounded samples for Unicode/NFC status, combining marks remaining after NFC, invisible or control characters, edge/line whitespace, line endings, unusual spaces, quotes, dashes, ellipses, and unusual hyphens. Sample utf8_start/utf8_end offsets are exact original-document byte ranges; for combining_marks_after_nfc, offsets identify the combining mark itself when the cluster is already NFC, or the full original grapheme cluster (marked span: \"cluster\") when non-NFC.",
+      parameters: .object([
+        "type": .string("object"),
+        "properties": .object([
+          "sample_limit": .object([
+            "type": .string("integer"),
+            "description": .string(
+              "Maximum sample entries or line numbers to include per check (1-20, default 5)."),
+          ])
+        ]),
+      ])),
+    ToolDefinition(
       name: "list_revisions",
       description:
         "List revision history metadata newest-first, including timestamps, origins, branch info, and change snippets.",
@@ -573,6 +587,9 @@ struct AgentToolRunner: Sendable {
       case "search_document":
         try rejectUnexpectedDocumentID(in: data, toolName: name, scope: .currentRead)
         payload = try handleSearchDocument(data)
+      case "analyze_document":
+        try rejectUnexpectedDocumentID(in: data, toolName: name, scope: .currentRead)
+        payload = try handleAnalyzeDocument(data)
       case "list_documents":
         try rejectUnexpectedDocumentID(in: data, toolName: name, scope: .libraryList)
         payload = try await handleListDocuments(data)
@@ -697,6 +714,121 @@ struct AgentToolRunner: Sendable {
       "match_count": .int(items.count),
       "has_more": .bool(result.hasMore),
       "matches": .array(items),
+    ])
+  }
+
+  // swift-format-ignore: AlwaysUseLowerCamelCase
+  private struct AnalyzeDocumentArgs: Decodable {
+    let sample_limit: Int?
+  }
+
+  private func handleAnalyzeDocument(_ data: Data) throws -> JSONValue {
+    let args = try decodeArgs(AnalyzeDocumentArgs.self, from: data)
+    let sampleLimit = min(20, max(1, args.sample_limit ?? 5))
+    let report = DocumentAnalysis.analyze(book.text, sampleLimit: sampleLimit)
+
+    func encodeDetailed(_ finding: DocumentAnalysis.DetailedFinding) -> JSONValue {
+      var obj: [String: JSONValue] = ["count": .int(finding.count)]
+      if finding.count > 0 {
+        obj["codepoints"] = .array(finding.codepoints.map(JSONValue.string))
+        if finding.codepointsTruncated {
+          obj["codepoints_truncated"] = .bool(true)
+        }
+        obj["samples"] = .array(
+          finding.samples.map { sample in
+            var sampleObj: [String: JSONValue] = [
+              "line": .int(sample.line),
+              "utf8_start": .int(sample.utf8Start),
+              "utf8_end": .int(sample.utf8End),
+              "codepoints": .array(sample.codepoints.map(JSONValue.string)),
+              "text": .string(sample.text),
+            ]
+            if sample.codepointsTruncated {
+              sampleObj["codepoints_truncated"] = .bool(true)
+            }
+            if sample.spansWholeCluster {
+              sampleObj["span"] = .string("cluster")
+            }
+            return .object(sampleObj)
+          })
+        if finding.truncated {
+          obj["truncated"] = .bool(true)
+        }
+      }
+      return .object(obj)
+    }
+
+    func encodeLines(_ finding: DocumentAnalysis.LineFinding) -> JSONValue {
+      var obj: [String: JSONValue] = ["count": .int(finding.count)]
+      if finding.count > 0 {
+        obj["sample_lines"] = .array(finding.sampleLines.map(JSONValue.int))
+        if finding.truncated {
+          obj["truncated"] = .bool(true)
+        }
+      }
+      return .object(obj)
+    }
+
+    func encodeInteriorSpaces(_ finding: DocumentAnalysis.InteriorSpacesFinding) -> JSONValue {
+      var obj: [String: JSONValue] = ["count": .int(finding.count)]
+      if finding.count > 0 {
+        obj["line_count"] = .int(finding.lineCount)
+        obj["sample_lines"] = .array(finding.sampleLines.map(JSONValue.int))
+        if finding.truncated {
+          obj["truncated"] = .bool(true)
+        }
+      }
+      return .object(obj)
+    }
+
+    return .object([
+      "revision_id": .string(book.head.uuidString),
+      "sample_limit": .int(sampleLimit),
+      "counts": .object([
+        "utf8_bytes": .int(report.counts.utf8Bytes),
+        "characters": .int(report.counts.characters),
+        "unicode_scalars": .int(report.counts.unicodeScalars),
+        "words": .int(report.counts.words),
+        "lines": .int(report.counts.lines),
+        "paragraphs": .int(report.counts.paragraphs),
+      ]),
+      "unicode": .object([
+        "is_nfc": .bool(report.unicode.isNFC),
+        "non_nfc_sequences": encodeDetailed(report.unicode.nonNFCSequences),
+        "combining_marks_after_nfc": encodeDetailed(report.unicode.combiningMarksAfterNFC),
+        "invisible_or_control_chars": encodeDetailed(report.unicode.invisibleOrControlChars),
+      ]),
+      "whitespace": .object([
+        "has_leading_whitespace": .bool(report.whitespace.hasLeadingWhitespace),
+        "has_trailing_whitespace": .bool(report.whitespace.hasTrailingWhitespace),
+        "trailing_newlines": .int(report.whitespace.trailingNewlines),
+        "ends_with_horizontal_whitespace": .bool(report.whitespace.endsWithHorizontalWhitespace),
+        "line_endings": .object([
+          "lf": .int(report.whitespace.lineEndings.lf),
+          "crlf": .int(report.whitespace.lineEndings.crlf),
+          "cr": .int(report.whitespace.lineEndings.cr),
+          "unicode_separators": .int(report.whitespace.lineEndings.unicodeSeparators),
+        ]),
+        "trailing_whitespace_lines": encodeLines(report.whitespace.trailingWhitespaceLines),
+        "interior_multiple_spaces": encodeInteriorSpaces(report.whitespace.interiorMultipleSpaces),
+        "multiple_blank_lines": encodeLines(report.whitespace.multipleBlankLines),
+        "unusual_spaces": encodeDetailed(report.whitespace.unusualSpaces),
+      ]),
+      "typography": .object([
+        "straight_single_quotes": .int(report.typography.straightSingleQuotes),
+        "left_curly_single_quotes": .int(report.typography.leftCurlySingleQuotes),
+        "right_curly_single_quotes": .int(report.typography.rightCurlySingleQuotes),
+        "straight_double_quotes": .int(report.typography.straightDoubleQuotes),
+        "left_curly_double_quotes": .int(report.typography.leftCurlyDoubleQuotes),
+        "right_curly_double_quotes": .int(report.typography.rightCurlyDoubleQuotes),
+        "en_dashes": .int(report.typography.enDashes),
+        "em_dashes": .int(report.typography.emDashes),
+        "double_hyphens": .int(report.typography.doubleHyphens),
+        "triple_hyphens": .int(report.typography.tripleHyphens),
+        "composed_ellipses": .int(report.typography.composedEllipses),
+        "three_dot_ellipses": .int(report.typography.threeDotEllipses),
+        "unusual_hyphens": encodeDetailed(report.typography.unusualHyphens),
+      ]),
     ])
   }
 
