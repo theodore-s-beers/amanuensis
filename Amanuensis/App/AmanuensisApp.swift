@@ -505,7 +505,7 @@ final class EditorStore: ObservableObject {
     currentDocumentID: UUID?,
     expectedGeneration: Int
   ) -> DocumentLibrary {
-    DocumentLibrary(
+    DocumentLibrary.batched(
       currentDocumentID: currentDocumentID,
       listSummaries: { [weak self] limit, offset in
         try Task.checkCancellation()
@@ -520,7 +520,7 @@ final class EditorStore: ObservableObject {
           return try database.activeLibraryDocumentSummaries(limit: limit, offset: offset)
         }
       },
-      loadAllDocuments: { [weak self] in
+      loadDocumentIDs: { [weak self] in
         try Task.checkCancellation()
         return try await MainActor.run {
           guard
@@ -530,7 +530,20 @@ final class EditorStore: ObservableObject {
           else {
             throw AssistantClient.Failure(message: "Document library is no longer available.")
           }
-          return try database.activeLibraryDocuments()
+          return try database.activeLibraryDocumentIDs()
+        }
+      },
+      loadDocuments: { [weak self] ids in
+        try Task.checkCancellation()
+        return try await MainActor.run {
+          guard
+            let self,
+            let database = self.assistantLibraryDatabase(
+              expectedDocumentID: currentDocumentID, expectedGeneration: expectedGeneration)
+          else {
+            throw AssistantClient.Failure(message: "Document library is no longer available.")
+          }
+          return try database.activeLibraryDocuments(ids: ids)
         }
       },
       loadDocument: { [weak self] documentID in

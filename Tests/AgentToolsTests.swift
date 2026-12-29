@@ -1,4 +1,5 @@
 import Foundation
+import SQLite3
 import Testing
 
 @testable import AmanuensisCore
@@ -2688,14 +2689,20 @@ struct AgentToolsTests {
       init(_ db: NotebookDatabase) { self.db = db }
     }
     let dbBox = DBBox(db)
-    let library = DocumentLibrary(
+    let library = DocumentLibrary.batched(
       currentDocumentID: currentID,
+      batchSize: 1,
       listSummaries: { limit, offset in
         try await MainActor.run {
           try dbBox.db.activeLibraryDocumentSummaries(limit: limit, offset: offset)
         }
       },
-      loadAllDocuments: { try await MainActor.run { try dbBox.db.activeLibraryDocuments() } },
+      loadDocumentIDs: {
+        try await MainActor.run { try dbBox.db.activeLibraryDocumentIDs() }
+      },
+      loadDocuments: { ids in
+        try await MainActor.run { try dbBox.db.activeLibraryDocuments(ids: ids) }
+      },
       loadDocument: { id in
         try await MainActor.run { try dbBox.db.activeLibraryDocument(id: id) }
       })
@@ -2771,5 +2778,219 @@ struct AgentToolsTests {
     #expect(
       capture.progress.contains(.runningTool(name: "search_documents", detail: "compass")))
     #expect(capture.progress.contains(.runningTool(name: "read_document", detail: nil)))
+  }
+
+  @Test @MainActor func testBatchedSQLiteSearchIndexOrderMidSearchTrashAndCancellation() async throws {
+    let dir = FileManager.default.temporaryDirectory
+      .appending(path: "amanuensis-batched-\(UUID().uuidString)")
+    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: dir) }
+
+    let dbURL = dir.appending(path: "library.sqlite")
+    let t = Date(timeIntervalSinceReferenceDate: 700_000_000)
+    var (db, initial) = try NotebookDatabase.open(url: dbURL, now: t)
+    let currentID = try #require(db.activeDocumentID)
+    let later = t.addingTimeInterval(1)
+    try db.renameDocument(currentID, title: "Stale", now: later)
+    let a = try db.createDocument(title: "CAFÉ", activate: false, now: later).id
+    let b = try db.createDocument(title: "Un café", activate: false, now: later).id
+    let c = try db.createDocument(title: "caféine", activate: false, now: t.addingTimeInterval(2))
+      .id
+    let trashed = try db.createDocument(title: "café", activate: false, now: t.addingTimeInterval(3))
+      .id
+    _ = try db.trashDocument(trashed)
+
+    // Verify dropping the partial index on an existing v4 DB is repaired on reopen, and that
+    // SQLite uses idx_documents_library_order without a TEMP B-TREE sort.
+    func explainPlan(_ sql: String) throws -> String {
+      var rawDB: OpaquePointer?
+      guard sqlite3_open_v2(dbURL.path, &rawDB, SQLITE_OPEN_READWRITE, nil) == SQLITE_OK,
+        let rawDB
+      else {
+        throw NSError(domain: "AgentToolsTests", code: 10)
+      }
+      defer { sqlite3_close(rawDB) }
+      var stmt: OpaquePointer?
+      guard sqlite3_prepare_v2(rawDB, "EXPLAIN QUERY PLAN " + sql, -1, &stmt, nil) == SQLITE_OK,
+        let stmt
+      else {
+        throw NSError(domain: "AgentToolsTests", code: 11)
+      }
+      defer { sqlite3_finalize(stmt) }
+      var lines: [String] = []
+      while sqlite3_step(stmt) == SQLITE_ROW {
+        if let cStr = sqlite3_column_text(stmt, 3) {
+          lines.append(String(cString: cStr))
+        }
+      }
+      return lines.joined(separator: "\n")
+    }
+
+    do {
+      var rawDB: OpaquePointer?
+      #expect(sqlite3_open_v2(dbURL.path, &rawDB, SQLITE_OPEN_READWRITE, nil) == SQLITE_OK)
+      defer { if let rawDB { sqlite3_close(rawDB) } }
+      #expect(
+        sqlite3_exec(rawDB, "DROP INDEX IF EXISTS idx_documents_library_order;", nil, nil, nil)
+          == SQLITE_OK)
+    }
+    (db, initial) = try NotebookDatabase.open(url: dbURL, now: t)
+
+    let idPlan = try explainPlan(
+      """
+      SELECT id FROM documents WHERE deleted_at IS NULL
+      ORDER BY updated_at DESC, created_at DESC, id ASC;
+      """)
+    #expect(idPlan.contains("idx_documents_library_order"))
+    #expect(!idPlan.localizedCaseInsensitiveContains("TEMP B-TREE"))
+
+    let pagePlan = try explainPlan(
+      """
+      SELECT id, title, text, created_at, updated_at FROM documents WHERE deleted_at IS NULL
+      ORDER BY updated_at DESC, created_at DESC, id ASC LIMIT 10 OFFSET 0;
+      """)
+    #expect(pagePlan.contains("idx_documents_library_order"))
+    #expect(!pagePlan.localizedCaseInsensitiveContains("TEMP B-TREE"))
+
+    // Verify batched search tie-breaking (updated_at DESC, created_at DESC, id ASC), Unicode
+    // whole-word matching, and pinned current document across pages.
+    var pinned = initial
+    try pinned.commit([.between("", "🪶 café CAFÉ caféine")], base: pinned.head, origin: .writer)
+
+    @MainActor final class DBBox {
+      let db: NotebookDatabase
+      var batchCallCount = 0
+      init(_ db: NotebookDatabase) { self.db = db }
+    }
+    let dbBox = DBBox(db)
+    let library = DocumentLibrary.batched(
+      currentDocumentID: currentID,
+      batchSize: 2,
+      listSummaries: { _, _ in fatalError("Unexpected list") },
+      loadDocumentIDs: {
+        try await MainActor.run { try dbBox.db.activeLibraryDocumentIDs() }
+      },
+      loadDocuments: { ids in
+        try await MainActor.run {
+          dbBox.batchCallCount += 1
+          return try dbBox.db.activeLibraryDocuments(ids: ids)
+        }
+      },
+      loadDocument: { _ in fatalError("Unexpected read") })
+
+    var runner = AgentToolRunner(
+      book: pinned, selection: nil, customTitle: "Pinned CAFÉ", library: library)
+    // Order: c (t+2, no whole-word match), then a & b (created at t+1, tied updated_at=t+1,
+    // ordered by id ASC), then currentID (created at t, updated_at=t+1).
+    let expected = [a.uuidString, b.uuidString].sorted() + [currentID.uuidString]
+    for offset in 0...4 {
+      dbBox.batchCallCount = 0
+      let args = """
+        {"query":"café","whole_word":true,"limit":1,"offset":\(offset),"matches_per_document":1}
+        """
+      let page = try decodeJSON(
+        await runner.execute(name: "search_documents", argumentsJSON: args))
+      #expect(dbBox.batchCallCount == 2)
+      #expect(page["searched_document_count"] == .int(4))
+      #expect(page["total_matching_documents"] == .int(3))
+      #expect(page["has_more"] == .bool(offset < 2))
+      if offset >= expected.count {
+        #expect(page["documents"] == .array([]))
+        #expect(page["returned_document_count"] == .int(0))
+        continue
+      }
+      #expect(page["returned_document_count"] == .int(1))
+      if case .array(let docs) = page["documents"], docs.count == 1,
+        case .object(let hit) = docs[0]
+      {
+        #expect(hit["document_id"] == .string(expected[offset]))
+        #expect(hit["matched_in_title"] == .bool(true))
+        #expect(hit["total_content_matches"] == .int(offset == 2 ? 2 : 0))
+        if offset == 2 {
+          #expect(hit["is_current"] == .bool(true))
+          #expect(hit["title"] == .string("Pinned CAFÉ"))
+        }
+      } else {
+        Issue.record("Expected one result at offset \(offset)")
+      }
+    }
+
+    // Verify trashing a document in a later batch excludes it immediately, and renaming an earlier
+    // document mid-search neither duplicates nor skips rows.
+    let midSearchLibrary = DocumentLibrary.batched(
+      currentDocumentID: currentID,
+      batchSize: 1,
+      listSummaries: { _, _ in fatalError("Unexpected list") },
+      loadDocumentIDs: {
+        try await MainActor.run { try dbBox.db.activeLibraryDocumentIDs() }
+      },
+      loadDocuments: { ids in
+        try await MainActor.run {
+          if ids == [c] {
+            _ = try dbBox.db.trashDocument(b)
+            try dbBox.db.renameDocument(a, title: "CAFÉ Renamed", now: t.addingTimeInterval(10))
+          }
+          return try dbBox.db.activeLibraryDocuments(ids: ids)
+        }
+      },
+      loadDocument: { _ in fatalError("Unexpected read") })
+    var midRunner = AgentToolRunner(
+      book: pinned, selection: nil, customTitle: "Pinned CAFÉ", library: midSearchLibrary)
+    let midResult = try decodeJSON(
+      await midRunner.execute(
+        name: "search_documents", argumentsJSON: #"{"query":"café","whole_word":true}"#))
+    #expect(midResult["searched_document_count"] == .int(3))
+    #expect(midResult["total_matching_documents"] == .int(2))
+    if case .array(let docs) = midResult["documents"] {
+      let returnedIDs = docs.compactMap { entry -> String? in
+        guard case .object(let obj) = entry, case .string(let id) = obj["document_id"] else {
+          return nil
+        }
+        return id
+      }
+      #expect(returnedIDs == [a.uuidString, currentID.uuidString])
+    } else {
+      Issue.record("Expected 2 remaining matches after mid-search trash")
+    }
+
+    // Verify cancellation stops fetching subsequent batches and discards partial counts.
+    var cancelBatchesLoaded = 0
+    let cancelLibrary = DocumentLibrary.batched(
+      currentDocumentID: nil,
+      batchSize: 1,
+      listSummaries: { _, _ in fatalError("Unexpected list") },
+      loadDocumentIDs: { [a, currentID] },
+      loadDocuments: { ids in
+        await MainActor.run {
+          cancelBatchesLoaded += 1
+          return [
+            LibraryDocument(
+              id: ids[0], customTitle: nil, text: "hit", createdAt: t, updatedAt: t)
+          ]
+        }
+      },
+      loadDocument: { _ in fatalError("Unexpected read") })
+    let cancelTask = Task {
+      var cancelRunner = AgentToolRunner(
+        book: Notebook(),
+        selection: nil,
+        library: DocumentLibrary(
+          currentDocumentID: nil,
+          listSummaries: cancelLibrary.listSummaries,
+          forEachDocument: { visit in
+            try await cancelLibrary.forEachDocument { doc in
+              try visit(doc)
+              withUnsafeCurrentTask { $0?.cancel() }
+            }
+          },
+          loadDocument: cancelLibrary.loadDocument))
+      return await cancelRunner.execute(
+        name: "search_documents", argumentsJSON: #"{"query":"hit","limit":1}"#)
+    }
+    let canceled = try decodeJSON(await cancelTask.value)
+    #expect(cancelBatchesLoaded == 1)
+    #expect(canceled["error"] != nil)
+    #expect(canceled["documents"] == nil)
+    #expect(canceled["total_matching_documents"] == nil)
   }
 }

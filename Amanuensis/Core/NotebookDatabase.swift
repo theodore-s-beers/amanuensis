@@ -709,19 +709,27 @@ final class NotebookDatabase {
     return LibraryDocumentSummaryPage(summaries: results, totalCount: totalCount)
   }
 
-  func activeLibraryDocuments() throws -> [LibraryDocument] {
-    var results: [LibraryDocument] = []
+  func activeLibraryDocumentIDs() throws -> [UUID] {
+    var results: [UUID] = []
     try queryEach(
       """
-      SELECT id, title, text, created_at, updated_at
+      SELECT id
       FROM documents
       WHERE deleted_at IS NULL
       ORDER BY updated_at DESC, created_at DESC, id ASC;
       """
     ) { stmt in
-      results.append(try parseLibraryDocument(stmt))
+      let idString = try columnText(stmt, 0)
+      guard let id = UUID(uuidString: idString) else { throw NotebookError.invalidHistory }
+      results.append(id)
     }
     return results
+  }
+
+  /// Look up each document individually by primary key rather than `WHERE deleted_at IS NULL AND
+  /// id IN (...)`, which can cause SQLite's planner to scan `idx_documents_active_updated` per batch.
+  func activeLibraryDocuments(ids: [UUID]) throws -> [LibraryDocument] {
+    try ids.compactMap { try activeLibraryDocument(id: $0) }
   }
 
   func activeLibraryDocument(id documentID: UUID) throws -> LibraryDocument? {
@@ -1181,6 +1189,13 @@ final class NotebookDatabase {
     guard version == Self.schemaVersion else {
       throw NotebookError.invalidHistory
     }
+
+    // Ensure the library-order index exists on both new and previously created v4 databases.
+    try execute(
+      """
+      CREATE INDEX IF NOT EXISTS idx_documents_library_order
+        ON documents(deleted_at, updated_at DESC, created_at DESC, id ASC);
+      """)
   }
 
   private func createV3Schema() throws {
@@ -1199,6 +1214,9 @@ final class NotebookDatabase {
 
       CREATE INDEX IF NOT EXISTS idx_documents_active_updated
         ON documents(deleted_at, updated_at DESC);
+
+      CREATE INDEX IF NOT EXISTS idx_documents_library_order
+        ON documents(deleted_at, updated_at DESC, created_at DESC, id ASC);
 
       CREATE TABLE IF NOT EXISTS revisions (
         seq INTEGER PRIMARY KEY AUTOINCREMENT,

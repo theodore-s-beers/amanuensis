@@ -114,10 +114,47 @@ struct SelectionContext: Sendable, Equatable {
 }
 
 struct DocumentLibrary: Sendable {
+  static let defaultSearchBatchSize = 16
+
   let currentDocumentID: UUID?
   let listSummaries: @Sendable (_ limit: Int, _ offset: Int) async throws -> LibraryDocumentSummaryPage
-  let loadAllDocuments: @Sendable () async throws -> [LibraryDocument]
+  let forEachDocument: @Sendable (_ visit: (LibraryDocument) throws -> Void) async throws -> Void
   let loadDocument: @Sendable (UUID) async throws -> LibraryDocument?
+
+  static func batched(
+    currentDocumentID: UUID?,
+    batchSize: Int = defaultSearchBatchSize,
+    listSummaries:
+      @escaping @Sendable (_ limit: Int, _ offset: Int) async throws ->
+      LibraryDocumentSummaryPage,
+    loadDocumentIDs: @escaping @Sendable () async throws -> [UUID],
+    loadDocuments: @escaping @Sendable ([UUID]) async throws -> [LibraryDocument],
+    loadDocument: @escaping @Sendable (UUID) async throws -> LibraryDocument?
+  ) -> DocumentLibrary {
+    let clampedBatchSize = max(1, batchSize)
+    return DocumentLibrary(
+      currentDocumentID: currentDocumentID,
+      listSummaries: listSummaries,
+      forEachDocument: { visit in
+        try Task.checkCancellation()
+        let ids = try await loadDocumentIDs()
+        var start = 0
+        while start < ids.count {
+          try Task.checkCancellation()
+          let end = min(ids.count, start + clampedBatchSize)
+          let batch = try await loadDocuments(Array(ids[start..<end]))
+          for doc in batch {
+            try autoreleasepool {
+              try Task.checkCancellation()
+              try visit(doc)
+            }
+          }
+          start = end
+        }
+        try Task.checkCancellation()
+      },
+      loadDocument: loadDocument)
+  }
 
   static func inMemory(
     currentDocumentID: UUID? = nil,
@@ -143,7 +180,12 @@ struct DocumentLibrary: Sendable {
           summaries: Array(summaries[clampedOffset..<end]),
           totalCount: summaries.count)
       },
-      loadAllDocuments: { sorted },
+      forEachDocument: { visit in
+        for document in sorted {
+          try Task.checkCancellation()
+          try visit(document)
+        }
+      },
       loadDocument: { id in byID[id] })
   }
 }
@@ -911,12 +953,15 @@ struct AgentToolRunner: Sendable {
     }
     let matchesPerDocument = min(5, max(1, args.matches_per_document ?? 3))
 
-    let rawDocuments = try await library.loadAllDocuments()
+    try Task.checkCancellation()
+    var searchedDocumentCount = 0
     var matchingDocumentCount = 0
     var items: [JSONValue] = []
-    items.reserveCapacity(min(limit, rawDocuments.count))
+    items.reserveCapacity(limit)
 
-    for rawDoc in rawDocuments {
+    try await library.forEachDocument { rawDoc in
+      try Task.checkCancellation()
+      searchedDocumentCount += 1
       let isCurrent = rawDoc.id == library.currentDocumentID
       let doc =
         isCurrent
@@ -949,7 +994,7 @@ struct AgentToolRunner: Sendable {
           offset: 0,
           includeEditOccurrences: false)
 
-        guard titleMatched || bodyResult.totalCount > 0 else { continue }
+        guard titleMatched || bodyResult.totalCount > 0 else { return }
         matchingDocumentCount += 1
 
         let matchItems: [JSONValue] = bodyResult.matches.map { match in
@@ -996,13 +1041,14 @@ struct AgentToolRunner: Sendable {
       }
     }
 
+    try Task.checkCancellation()
     return .object([
       "query": .string(args.query),
       "case_sensitive": .bool(caseSensitive),
       "whole_word": .bool(wholeWord),
       "context_lines": .int(contextLines),
       "matches_per_document": .int(matchesPerDocument),
-      "searched_document_count": .int(rawDocuments.count),
+      "searched_document_count": .int(searchedDocumentCount),
       "total_matching_documents": .int(matchingDocumentCount),
       "offset": .int(offset),
       "returned_document_count": .int(items.count),
