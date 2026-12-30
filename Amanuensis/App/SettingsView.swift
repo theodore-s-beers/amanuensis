@@ -57,6 +57,9 @@ extension Provider {
 }
 
 struct SettingsView: View {
+  private static let privacyPolicyURL = URL(
+    string: "https://github.com/theodore-s-beers/amanuensis/blob/main/PRIVACY.md")!
+
   @Environment(\.dismiss) private var dismiss
   @State private var provider: Provider
   @State private var model = ""
@@ -141,6 +144,13 @@ struct SettingsView: View {
               .foregroundStyle(Theme.accent)
           }
           .foregroundStyle(Theme.secondaryText)
+        }
+        .listRowBackground(Theme.surface)
+        Section {
+          Link(destination: Self.privacyPolicyURL) {
+            Label("Privacy policy", systemImage: "hand.raised")
+              .foregroundStyle(Theme.accent)
+          }
         }
         .listRowBackground(Theme.surface)
       }

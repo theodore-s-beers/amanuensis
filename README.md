@@ -16,7 +16,7 @@ Built with Swift 6, SwiftUI, UIKit, and SQLite with zero third-party dependencie
 
 Open **Assistant settings** to choose a provider (**OpenAI**, **Google Gemini**, **OpenRouter**, or **OpenCode**), pick or enter a Chat Completions model that supports tool calling, save your API key (stored in the iOS Keychain, device-only), and explicitly allow document sharing for that provider.
 
-Amanuensis sends document and conversation content to your configured provider only after you allow sharing for that provider and send a message. Requests can include the current document, selection, recent conversation, requested revision history, and other active documents. The assistant's library tools exclude Trash, though text previously quoted in another document's conversation remains in that conversation until cleared.
+Amanuensis sends document and conversation content to your configured provider only after you allow sharing for that provider and send a message. Requests can include the current document, selection, recent conversation, requested revision history, and other active documents. The assistant's library tools exclude Trash, though text previously quoted in another document's conversation remains in that conversation until cleared. See [PRIVACY.md](PRIVACY.md) for the full privacy policy.
 
 ## Project layout
 
