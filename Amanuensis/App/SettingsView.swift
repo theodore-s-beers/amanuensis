@@ -57,8 +57,7 @@ extension Provider {
 }
 
 struct SettingsView: View {
-  private static let privacyPolicyURL = URL(
-    string: "https://github.com/theodore-s-beers/amanuensis/blob/main/PRIVACY.md")!
+  private static let privacyPolicyURL = URL(string: "https://amanuensis.page/privacy/")!
 
   @Environment(\.dismiss) private var dismiss
   @State private var provider: Provider

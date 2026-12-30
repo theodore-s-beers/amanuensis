@@ -42,4 +42,4 @@ You can use Amanuensis completely offline without configuring an AI provider.
 
 ## Changes and contact
 
-Updates to this privacy policy will be published at this URL. For questions or privacy inquiries, please open an issue on the [Amanuensis GitHub repository](https://github.com/theodore-s-beers/amanuensis/issues).
+The canonical version of this privacy policy is published at [amanuensis.page/privacy](https://amanuensis.page/privacy/), where updates will be posted. For privacy questions or inquiries, email [support@amanuensis.page](mailto:support@amanuensis.page). For public bug reports, you can also open an issue on the [Amanuensis GitHub repository](https://github.com/theodore-s-beers/amanuensis/issues).
