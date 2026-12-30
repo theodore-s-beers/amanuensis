@@ -34,7 +34,47 @@ enum Provider: String, CaseIterable, Sendable {
   }
 }
 
+enum AssistantConsent {
+  enum SaveDecision: Equatable, Sendable {
+    case apply
+    case revokedElsewhere
+  }
+
+  // One active recipient at a time. Bump the version if the disclosed scope expands.
+  private static let key = "assistant.documentSharing.v1"
+
+  static func allows(_ provider: Provider, in defaults: UserDefaults = .standard) -> Bool {
+    defaults.string(forKey: key) == provider.rawValue
+  }
+
+  static func saveDecision(
+    for provider: Provider,
+    requestedAllowSharing: Bool,
+    loadedAllowSharing: Bool,
+    in defaults: UserDefaults = .standard
+  ) -> SaveDecision {
+    if requestedAllowSharing, loadedAllowSharing, !allows(provider, in: defaults) {
+      return .revokedElsewhere
+    }
+    return .apply
+  }
+
+  static func set(
+    _ provider: Provider?,
+    in defaults: UserDefaults = .standard,
+    onRevoke: () -> Void = {}
+  ) {
+    let previous = defaults.string(forKey: key)
+    guard previous != provider?.rawValue else { return }
+    defaults.set(provider?.rawValue, forKey: key)
+    if previous != nil {
+      onRevoke()
+    }
+  }
+}
+
 struct AssistantClient: Sendable {
+  typealias ConsentCheck = @Sendable (Provider) -> Bool
   typealias Transport = @Sendable (URLRequest) async throws -> (Data, URLResponse)
   static let requestCanceledText = "Request canceled."
 
@@ -272,6 +312,7 @@ struct AssistantClient: Sendable {
   let model: String
   let key: String
   let maxToolRounds: Int
+  private let hasConsent: ConsentCheck
   let transport: Transport
 
   init(
@@ -279,12 +320,14 @@ struct AssistantClient: Sendable {
     model: String,
     key: String,
     maxToolRounds: Int = 8,
+    hasConsent: @escaping ConsentCheck = { AssistantConsent.allows($0) },
     transport: @escaping Transport = { try await URLSession.shared.data(for: $0) }
   ) {
     self.provider = provider
     self.model = model
     self.key = key
     self.maxToolRounds = max(1, maxToolRounds)
+    self.hasConsent = hasConsent
     self.transport = transport
   }
 
@@ -514,6 +557,13 @@ struct AssistantClient: Sendable {
     tools: [ToolDefinition]?,
     toolChoice: String?
   ) async throws -> ChatMessage {
+    try Task.checkCancellation()
+    // Initial prompt, tool results, and the final tool-limit request all pass through here.
+    guard hasConsent(provider) else {
+      throw Failure(
+        message:
+          "To share documents with \(provider.rawValue), allow sharing in Assistant settings.")
+    }
     var request = URLRequest(url: provider.endpoint)
     request.httpMethod = "POST"
     request.setValue("application/json", forHTTPHeaderField: "Content-Type")

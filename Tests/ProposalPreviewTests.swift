@@ -103,6 +103,7 @@ struct ProposalPreviewTests {
       provider: .openAI,
       model: "gpt-test",
       key: "test-key",
+      hasConsent: { $0 == .openAI },
       transport: { request in
         let step = round.withLock { r -> Int in
           r += 1
@@ -150,6 +151,7 @@ struct ProposalPreviewTests {
       provider: .openAI,
       model: "gpt-test",
       key: "test-key",
+      hasConsent: { $0 == .openAI },
       transport: { _ in throw URLError(.cancelled) })
 
     await #expect(throws: CancellationError.self) {
@@ -162,6 +164,7 @@ struct ProposalPreviewTests {
       provider: .openAI,
       model: "gpt-test",
       key: "test-key",
+      hasConsent: { $0 == .openAI },
       transport: { _ in
         startedContinuation.yield()
         try await Task.sleep(for: .seconds(30))

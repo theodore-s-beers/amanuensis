@@ -136,7 +136,9 @@ struct DocumentsView: View {
         }
       }
       .sheet(isPresented: $showingSettings) {
-        SettingsView(provider: Provider(rawValue: provider) ?? .openAI)
+        SettingsView(
+          provider: Provider(rawValue: provider) ?? .openAI,
+          cancelRequest: store.cancelAssistantRequest)
       }
       .alert(
         "Rename document",

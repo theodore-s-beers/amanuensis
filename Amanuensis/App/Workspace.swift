@@ -8,7 +8,7 @@ struct Workspace: View {
   @State private var page: Page = .split
   @State private var dragOffsetX: CGFloat = 0
   @State private var documents = false
-  @State private var settings = false
+  @State private var settingsSheet: SettingsSheet?
   @State private var history = false
   @State private var renamingTarget: DocumentActionTarget?
   @State private var renameText = ""
@@ -31,6 +31,12 @@ struct Workspace: View {
   init(store: EditorStore, editor: DocumentEditorController? = nil) {
     self.store = store
     _editor = StateObject(wrappedValue: editor ?? DocumentEditorController())
+  }
+
+  private struct SettingsSheet: Identifiable {
+    let id = UUID()
+    let provider: Provider
+    let notice: String?
   }
 
   private struct DocumentActionTarget: Identifiable, Equatable {
@@ -270,8 +276,11 @@ struct Workspace: View {
       .sheet(isPresented: $documents) {
         DocumentsView(store: store)
       }
-      .sheet(isPresented: $settings) {
-        SettingsView(provider: Provider(rawValue: provider) ?? .openAI)
+      .sheet(item: $settingsSheet) { sheet in
+        SettingsView(
+          provider: sheet.provider,
+          notice: sheet.notice,
+          cancelRequest: store.cancelAssistantRequest)
       }
       .sheet(isPresented: $history) { HistoryView(store: store) }
       .sheet(item: $previewedProposal) { item in
@@ -922,8 +931,13 @@ struct Workspace: View {
     do {
       let key = try Credentials.read(provider)
       let model = UserDefaults.standard.string(forKey: "model." + provider.rawValue) ?? ""
-      guard !key.isEmpty, !model.isEmpty else {
-        settings = true
+      let hasCredentials = !key.isEmpty && !model.isEmpty
+      guard hasCredentials, AssistantConsent.allows(provider) else {
+        settingsSheet = SettingsSheet(
+          provider: provider,
+          notice: hasCredentials
+            ? "Allow document sharing below and tap Save to send messages."
+            : nil)
         return
       }
       let prompt = activeDraft

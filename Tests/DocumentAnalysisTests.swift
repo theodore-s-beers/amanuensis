@@ -265,6 +265,7 @@ struct DocumentAnalysisTests {
       provider: .openAI,
       model: "gpt-4o",
       key: "sk-test",
+      hasConsent: { $0 == .openAI },
       transport: { request in
         let body = String(decoding: request.httpBody ?? Data(), as: UTF8.self)
         let round = state.nextRound(body)

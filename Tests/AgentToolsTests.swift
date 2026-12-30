@@ -1172,6 +1172,7 @@ struct AgentToolsTests {
       provider: .openAI,
       model: "gpt-test",
       key: "sk-test",
+      hasConsent: { $0 == .openAI },
       transport: { req in try await server.next(for: req) })
 
     let reply = try await client.reply(in: book, selection: NSRange(location: 0, length: 0))
@@ -1316,6 +1317,7 @@ struct AgentToolsTests {
       model: "test-model",
       key: "sk-test",
       maxToolRounds: 1,
+      hasConsent: { $0 == .openRouter },
       transport: { req in try await limitServer.next(for: req) })
 
     let reply = try await client.reply(in: book, selection: NSRange(location: 0, length: 0))
@@ -1332,6 +1334,7 @@ struct AgentToolsTests {
       provider: .openAI,
       model: "bad-model",
       key: "sk-test",
+      hasConsent: { $0 == .openAI },
       transport: { req in
         let http = HTTPURLResponse(
           url: req.url!, statusCode: 400, httpVersion: nil, headerFields: nil)!
@@ -1421,6 +1424,7 @@ struct AgentToolsTests {
       provider: .gemini,
       model: "gemini-2.5-flash",
       key: "AIza-test-key",
+      hasConsent: { $0 == .gemini },
       transport: { req in try await server.next(for: req) })
 
     let reply = try await client.reply(in: book, selection: NSRange(location: 0, length: 0))
@@ -1437,6 +1441,7 @@ struct AgentToolsTests {
       provider: .gemini,
       model: "gemini-nonexistent",
       key: "AIza-test-key",
+      hasConsent: { $0 == .gemini },
       transport: { req in
         let http = HTTPURLResponse(
           url: req.url!, statusCode: 404, httpVersion: nil, headerFields: nil)!
@@ -1513,6 +1518,7 @@ struct AgentToolsTests {
       provider: .gemini,
       model: "gemini-test",
       key: "AIza-test-key",
+      hasConsent: { $0 == .gemini },
       transport: { req in try await idLessServer.next(for: req) })
     let idLessReply = try await idLessGemini.reply(in: book, selection: NSRange(location: 0, length: 0))
     #expect(idLessReply.text == "Done without ID.")
@@ -1549,6 +1555,7 @@ struct AgentToolsTests {
       provider: .openAI,
       model: "gpt-test",
       key: "sk-test",
+      hasConsent: { $0 == .openAI },
       transport: { req in await openAIServer.next(for: req) })
     do {
       _ = try await strictOpenAI.reply(in: book, selection: NSRange(location: 0, length: 0))
@@ -1586,6 +1593,7 @@ struct AgentToolsTests {
           req.url?.absoluteString
             == "https://generativelanguage.googleapis.com/v1beta/openai/models")
         #expect(req.httpMethod == "GET")
+        #expect(req.httpBody == nil)
         #expect(req.value(forHTTPHeaderField: "Authorization") == "Bearer AIza-test")
         let http = HTTPURLResponse(
           url: req.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
@@ -1755,6 +1763,7 @@ struct AgentToolsTests {
       provider: .openAI,
       model: "gpt-4o",
       key: "sk-test",
+      hasConsent: { $0 == .openAI },
       transport: { request in
         recorder.bodyText = String(decoding: request.httpBody ?? Data(), as: UTF8.self)
         let http = HTTPURLResponse(
@@ -1922,6 +1931,7 @@ struct AgentToolsTests {
       provider: .openAI,
       model: "gpt-4o",
       key: "sk-test",
+      hasConsent: { $0 == .openAI },
       transport: { request in
         let body = String(decoding: request.httpBody ?? Data(), as: UTF8.self)
         recorder.requests.append(body)
@@ -1976,6 +1986,7 @@ struct AgentToolsTests {
       provider: .openAI,
       model: "gpt-4o",
       key: "sk-test",
+      hasConsent: { $0 == .openAI },
       transport: { request in
         recorder.lastBody = String(decoding: request.httpBody ?? Data(), as: UTF8.self)
         let http = HTTPURLResponse(
@@ -2741,6 +2752,7 @@ struct AgentToolsTests {
       provider: .openAI,
       model: "gpt-4o",
       key: "sk-test",
+      hasConsent: { $0 == .openAI },
       transport: { request in
         let body = String(decoding: request.httpBody ?? Data(), as: UTF8.self)
         let round = capture.nextRound(body)

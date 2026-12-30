@@ -568,6 +568,86 @@ final class EditorIntegrationTests: XCTestCase {
 
   // MARK: - 8. Multi-document switching, Trash, and in-flight request cancellation
 
+  func testDeniedSharingPreservesDraftAndLocalEditing() throws {
+    let store = fixture.store
+    let id = try XCTUnwrap(store.activeDocumentID)
+    store.setUnsentAssistantDraft("Private question", for: id)
+    let started = store.sendAssistantMessage(
+      prompt: "Private question",
+      selection: nil,
+      provider: .openAI,
+      model: "test",
+      key: "test",
+      hasConsent: { _ in false },
+      transport: { _ in
+        XCTFail("Unexpected assistant request without sharing consent")
+        throw URLError(.badURL)
+      })
+    XCTAssertFalse(started)
+    XCTAssertFalse(store.isSendingAssistantRequest)
+    XCTAssertTrue(store.book.messages.isEmpty)
+    XCTAssertEqual(store.unsentAssistantDraft(for: id), "Private question")
+
+    fixture.focusEditor()
+    fixture.type("Local")
+    fixture.assertConsistent(text: "Local", selection: NSRange(location: 5, length: 0))
+  }
+
+  func testRevokingConsentCancelsInFlightAssistantRequest() async throws {
+    let suite = UUID().uuidString
+    let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+    defer { defaults.removePersistentDomain(forName: suite) }
+    AssistantConsent.set(.openAI, in: defaults)
+
+    final class Probe: @unchecked Sendable {
+      private let lock = NSLock()
+      private var _started = false
+      private var _canceled = false
+      var started: Bool { lock.withLock { _started } }
+      var canceled: Bool { lock.withLock { _canceled } }
+      func markStarted() { lock.withLock { _started = true } }
+      func markCanceled() { lock.withLock { _canceled = true } }
+    }
+    let probe = Probe()
+
+    let started = fixture.store.sendAssistantMessage(
+      prompt: "Draft a summary",
+      selection: nil,
+      provider: .openAI,
+      model: "gpt-test",
+      key: "test-key",
+      hasConsent: { AssistantConsent.allows($0, in: UserDefaults(suiteName: suite)!) },
+      transport: { _ in
+        probe.markStarted()
+        do {
+          try await Task.sleep(for: .seconds(10))
+          throw URLError(.timedOut)
+        } catch is CancellationError {
+          probe.markCanceled()
+          throw CancellationError()
+        }
+      })
+    XCTAssertTrue(started)
+
+    let deadline = Date().addingTimeInterval(2)
+    while !probe.started && Date() < deadline {
+      try? await Task.sleep(for: .milliseconds(15))
+    }
+    XCTAssertTrue(probe.started)
+
+    AssistantConsent.set(nil, in: defaults, onRevoke: fixture.store.cancelAssistantRequest)
+
+    let cancelDeadline = Date().addingTimeInterval(2)
+    while (!probe.canceled || fixture.store.isSendingAssistantRequest) && Date() < cancelDeadline {
+      try? await Task.sleep(for: .milliseconds(15))
+    }
+    XCTAssertTrue(probe.canceled)
+    XCTAssertFalse(fixture.store.isSendingAssistantRequest)
+    XCTAssertEqual(
+      fixture.store.book.messages.map(\.text),
+      ["Draft a summary", AssistantClient.requestCanceledText])
+  }
+
   func testMultiDocumentSwitchingCancelsInFlightRequestAndSyncsEditor() async throws {
     final class RequestProbe: @unchecked Sendable {
       private let lock = NSLock()
@@ -612,6 +692,7 @@ final class EditorIntegrationTests: XCTestCase {
       provider: .openAI,
       model: "gpt-4.1-mini",
       key: "test-key",
+      hasConsent: { $0 == .openAI },
       transport: { request in
         probe.markStarted()
         do {
@@ -690,6 +771,7 @@ final class EditorIntegrationTests: XCTestCase {
       provider: .openAI,
       model: "gpt-4.1-mini",
       key: "test-key",
+      hasConsent: { $0 == .openAI },
       transport: { request in
         probe.recordFollowUp(String(decoding: request.httpBody ?? Data(), as: UTF8.self))
         let response = HTTPURLResponse(
@@ -790,6 +872,7 @@ final class EditorIntegrationTests: XCTestCase {
       provider: .openAI,
       model: "gpt-4o",
       key: "sk-test",
+      hasConsent: { $0 == .openAI },
       transport: { request in
         let body = String(decoding: request.httpBody ?? Data(), as: UTF8.self)
         let round = recorder.nextRound(body: body)
@@ -912,6 +995,7 @@ final class EditorIntegrationTests: XCTestCase {
       provider: .openAI,
       model: "gpt-4o",
       key: "sk-test",
+      hasConsent: { $0 == .openAI },
       transport: { request in
         let body = String(decoding: request.httpBody ?? Data(), as: UTF8.self)
         let round = recorder.record(body: body)

@@ -426,9 +426,10 @@ final class EditorStore: ObservableObject {
     provider: Provider,
     model: String,
     key: String,
+    hasConsent: @escaping AssistantClient.ConsentCheck = { AssistantConsent.allows($0) },
     transport: @escaping AssistantClient.Transport = { try await URLSession.shared.data(for: $0) }
   ) -> Bool {
-    guard !isSendingAssistantRequest else { return false }
+    guard !isSendingAssistantRequest, hasConsent(provider) else { return false }
     guard appendMessage(Message(fromWriter: true, text: prompt)) else { return false }
     let requestBook = book
     let requestCustomTitle = activeDocumentCustomTitle
@@ -450,7 +451,7 @@ final class EditorStore: ObservableObject {
       }
       do {
         let reply = try await AssistantClient(
-          provider: provider, model: model, key: key, transport: transport
+          provider: provider, model: model, key: key, hasConsent: hasConsent, transport: transport
         ).reply(
           in: requestBook,
           selection: selection,
